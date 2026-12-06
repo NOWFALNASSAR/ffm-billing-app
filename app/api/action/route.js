@@ -172,8 +172,10 @@ export async function POST(req) {
 
       /* ------------------------------- parties ----------------------------- */
       case 'party': {
+        if (me.role !== 'ADMIN') return bad('Only an admin can add a ledger.');
         const name = String(payload.name || '').trim();
         if (!name) return bad('Name is needed.');
+        if (!['supplier', 'customer', 'expense'].includes(payload.kind)) return bad('Choose supplier, customer or expense.');
         await sql`
           INSERT INTO parties (kind, name, phone, opening)
           VALUES (${payload.kind}, ${name}, ${payload.phone || null}, ${Number(payload.opening) || 0})
@@ -334,29 +336,20 @@ export async function POST(req) {
       /* --------------------------- purchase budget ------------------------- */
       case 'budget': {
         if (me.role !== 'ADMIN') return bad('Only an admin can change the purchase budget.');
-        const v = (x) => Math.max(0, Math.round(Number(x) || 0));
         const pct = Math.min(100, Math.max(1, Number(payload.pct) || 70));
-        await sql`
-          UPDATE settings SET budget_on = ${payload.on === true},
-            budget_daily = ${v(payload.daily)}, budget_weekly = ${v(payload.weekly)},
-            budget_monthly = ${v(payload.monthly)}, budget_pct = ${pct}
-          WHERE id = 1`;
-        await log(me.name, `Purchase budget ${payload.on === true ? 'ON' : 'OFF'}: day ${money(v(payload.daily))}, ` +
-          `week ${money(v(payload.weekly))}, month ${money(v(payload.monthly))}`);
+        await sql`UPDATE settings SET budget_on = ${payload.on === true}, budget_pct = ${pct} WHERE id = 1`;
+        await log(me.name, `Purchase budget ${payload.on === true ? 'ON' : 'OFF'} at ${pct}% of sales`);
         return ok();
       }
 
       case 'partyBudgets': {
         if (me.role !== 'ADMIN') return bad('Only an admin can change supplier budgets.');
         const list = Array.isArray(payload.rows) ? payload.rows : [];
-        const v = (x) => Math.max(0, Math.round(Number(x) || 0));
+        const v = (x) => Math.min(100, Math.max(0, Math.round((Number(x) || 0) * 100) / 100));
         for (const r of list) {
-          await sql`
-            UPDATE parties SET budget_daily = ${v(r.daily)}, budget_weekly = ${v(r.weekly)},
-              budget_monthly = ${v(r.monthly)}
-            WHERE id = ${Number(r.id)} AND kind = 'supplier'`;
+          await sql`UPDATE parties SET budget_share = ${v(r.share)} WHERE id = ${Number(r.id)} AND kind = 'supplier'`;
         }
-        await log(me.name, `Updated supplier budgets for ${list.length} suppliers`);
+        await log(me.name, `Updated supplier budget % for ${list.length} suppliers`);
         return ok();
       }
 

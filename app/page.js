@@ -75,8 +75,31 @@ function purchaseUse(c, partyId) {
   return { d, w, m };
 }
 
-const shopLimits = (s) => ({ d: num(s.budget_daily), w: num(s.budget_weekly), m: num(s.budget_monthly) });
-const partyLimits = (p) => ({ d: num(p?.budget_daily), w: num(p?.budget_weekly), m: num(p?.budget_monthly) });
+const daysInMonth = (d) => {
+  const [y, m] = d.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+};
+// Average daily sales over the 28 days before the selected day (days with sales only) — same as the server.
+function salesAvg(c) {
+  const from = addDays(c.date, -28), to = addDays(c.date, -1);
+  let tot = 0; const days = new Set();
+  for (const t of c.live) {
+    if (t.type === 'sale' && t.date >= from && t.date <= to) { tot += Number(t.amount); days.add(t.date); }
+  }
+  return days.size ? tot / days.size : 0;
+}
+// Shop budget = budget % of sales. It moves with sales by itself.
+function shopLimits(c) {
+  const d = salesAvg(c) * (num(c.settings.budget_pct) || 70) / 100;
+  return { d, w: d * 7, m: d * daysInMonth(c.date) };
+}
+// Supplier budget = the supplier's % share of the shop budget.
+function partyLimits(c, p) {
+  const sh = num(p?.budget_share) / 100;
+  if (!(sh > 0)) return { d: 0, w: 0, m: 0 };
+  const s = shopLimits(c);
+  return { d: s.d * sh, w: s.w * sh, m: s.m * sh };
+}
 const hasLimit = (l) => l.d > 0 || l.w > 0 || l.m > 0;
 
 // Save a purchase. When it crosses the budget, staff are told why and nothing is saved;
@@ -108,9 +131,9 @@ function BudgetHint({ c, partyId, amt }) {
       .map(([l, k]) => ({ l, left: lim[k] - use[k] }));
     if (parts.length) lines.push({ who, parts });
   };
-  add('കട', shopLimits(c.settings), purchaseUse(c, null));
+  add('കട', shopLimits(c), purchaseUse(c, null));
   const p = partyId ? c.parties.find((x) => x.id === partyId) : null;
-  if (p && hasLimit(partyLimits(p))) add(p.name, partyLimits(p), purchaseUse(c, partyId));
+  if (p && hasLimit(partyLimits(c, p))) add(p.name + ` (${num(p.budget_share)}%)`, partyLimits(c, p), purchaseUse(c, partyId));
   if (!lines.length) return null;
   return (
     <div className="card" style={{ marginTop: 0, marginBottom: 14, padding: 12 }}>
@@ -275,7 +298,7 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v24</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v25</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
@@ -501,7 +524,6 @@ function Entry(c) {
   const more = [
     ['bill_sale', 'Item billing', 'Sell item-wise · optional'],
     ['bill_purchase', 'Item purchase', 'Buy item-wise · optional'],
-    ['party', 'Add supplier / customer', 'New name'],
     ['order', 'Pass an order', 'Short items to a supplier'],
     ['item', 'Add item', 'For order lists'],
     ['bill', 'Upload a bill', 'Photo of a bill'],
@@ -543,18 +565,120 @@ function outstanding(c, partyId) {
   return bal;
 }
 
-/* Searchable party picker — the supplier list gets long. */
-function PartyPicker({ c, kind, value, onChange }) {
+/* ------------------------- ledger sorting and filters --------------------- */
+// Last purchase / last payment date for every ledger, in one pass.
+function partyStats(entries) {
+  const st = {};
+  for (const t of entries) {
+    if (!t.party_id) continue;
+    const x = st[t.party_id] || (st[t.party_id] = { buy: '', pay: '', spent: 0 });
+    if (['purchase', 'opening_purchase', 'sale'].includes(t.type) && t.date > x.buy) x.buy = t.date;
+    if (['supplier_payment', 'customer_collection', 'expense'].includes(t.type) && t.date > x.pay) x.pay = t.date;
+    if (t.type === 'expense') x.spent += Number(t.amount);
+  }
+  return st;
+}
+
+// What a ledger shows: balance for suppliers and customers, total paid for expense ledgers.
+const ledgerValue = (c, p, st) => p.kind === 'expense' ? (st[p.id]?.spent || 0) : outstanding(c, p.id);
+
+const SORTS = {
+  supplier: [['name', 'Name A → Z'], ['name_d', 'Name Z → A'], ['bal_d', 'Balance high → low'], ['bal', 'Balance low → high'],
+    ['buy', 'Last purchase — latest'], ['buy_o', 'Last purchase — oldest'], ['pay', 'Last payment — latest'], ['pay_o', 'Last payment — oldest']],
+  customer: [['name', 'Name A → Z'], ['name_d', 'Name Z → A'], ['bal_d', 'Balance high → low'], ['bal', 'Balance low → high'],
+    ['buy', 'Last sale — latest'], ['buy_o', 'Last sale — oldest'], ['pay', 'Last collection — latest'], ['pay_o', 'Last collection — oldest']],
+  expense: [['name', 'Name A → Z'], ['name_d', 'Name Z → A'], ['bal_d', 'Total paid high → low'], ['bal', 'Total paid low → high'],
+    ['pay', 'Last paid — latest'], ['pay_o', 'Last paid — oldest']],
+};
+
+function sortParties(c, list, sort, st, q) {
+  const qq = (q || '').trim().toLowerCase();
+  const rows = list.filter((p) => !qq || p.name.toLowerCase().includes(qq) || (p.phone || '').includes(qq))
+    .map((p) => ({ p, val: ledgerValue(c, p, st), buy: st[p.id]?.buy || '', pay: st[p.id]?.pay || '' }));
+  const byName = (a, b) => a.p.name.localeCompare(b.p.name);
+  // A ledger that never had the date goes last in "latest" and first in "oldest".
+  const dateCmp = (k, asc) => (a, b) => (a[k] === b[k] ? byName(a, b) : (a[k] < b[k] ? -1 : 1) * (asc ? 1 : -1));
+  const cmp = {
+    name: byName, name_d: (a, b) => -byName(a, b),
+    bal_d: (a, b) => b.val - a.val || byName(a, b), bal: (a, b) => a.val - b.val || byName(a, b),
+    buy: dateCmp('buy', false), buy_o: dateCmp('buy', true), pay: dateCmp('pay', false), pay_o: dateCmp('pay', true),
+  }[sort] || byName;
+  return rows.sort(cmp);
+}
+
+function SortBar({ kind, sort, setSort, q, setQ }) {
+  return (
+    <div className="grid2" style={{ marginTop: 12 }}>
+      <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name or phone" />
+      <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort">
+        {SORTS[kind].map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+      </select>
+    </div>
+  );
+}
+
+function PartyList({ c, kind, onOpen }) {
+  const [sort, setSort] = useState(kind === 'expense' ? 'pay' : 'name');
   const [q, setQ] = useState('');
-  const list = c.parties.filter((p) => p.kind === kind);
+  const st = useMemo(() => partyStats(c.entries), [c.entries]);
+  const all = c.parties.filter((p) => p.kind === kind);
+  const rows = sortParties(c, all, sort, st, q);
+  const total = all.reduce((a, p) => a + ledgerValue(c, p, st), 0);
+  const words = { supplier: ['Total payable', 'purchase', 'payment'], customer: ['Total receivable', 'sale', 'collection'],
+    expense: ['Total paid — all expense ledgers', '', 'paid'] }[kind];
+
+  return (
+    <>
+      <div className="card">
+        <span className="lbl">{words[0]}</span>
+        <div className="big">{money(total)}</div>
+        <SortBar kind={kind} sort={sort} setSort={setSort} q={q} setQ={setQ} />
+      </div>
+      <div className="card">
+        {rows.length === 0
+          ? <p className="empty">{kind === 'expense'
+              ? 'No expense ledgers yet. Admin: Reports → Add ledger (e.g. Chitty).' : 'Nothing here.'}</p>
+          : rows.map(({ p, val, buy, pay }) => (
+            <button key={p.id} className="item" style={{ width: '100%', textAlign: 'left' }} onClick={() => onOpen(p.id)}>
+              <div style={{ minWidth: 0 }}><b style={{ fontSize: 15 }}>{p.name}</b>
+                <small>{kind !== 'expense' && <>last {words[1]} {buy ? dshow(buy) : '—'} · </>}
+                  last {words[2]} {pay ? dshow(pay) : '—'}</small></div>
+              <span className="v">{money(val)}</span>
+            </button>
+          ))}
+      </div>
+    </>
+  );
+}
+
+/* Searchable party picker — the supplier list gets long. */
+function PartyPicker({ c, kind, value, onChange, label }) {
+  const [q, setQ] = useState('');
+  const [sort, setSort] = useState('name');
+  const st = useMemo(() => partyStats(c.entries), [c.entries]);
+  const list = sortParties(c, c.parties.filter((p) => p.kind === kind), sort, st, '').map((x) => x.p);
   const shown = q.trim()
     ? list.filter((p) => p.name.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 6)
     : [];
   const chosen = list.find((p) => p.id === Number(value));
+  const lastOf = (p) => {
+    const x = st[p.id];
+    if (!x) return '';
+    if (sort.startsWith('pay')) return x.pay ? ' · paid ' + dshow(x.pay) : ' · never paid';
+    if (sort.startsWith('buy')) return x.buy ? ' · last ' + dshow(x.buy) : '';
+    if (sort.startsWith('bal')) return ' · ' + money(ledgerValue(c, p, st));
+    return '';
+  };
 
   return (
     <div className="f">
-      <label className="lbl">{kind}</label>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+        <label className="lbl">{label || kind}</label>
+        <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort list"
+          style={{ width: 'auto', padding: '4px 8px', fontSize: 12, marginBottom: 6 }}>
+          {SORTS[kind].map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        </select>
+      </div>
       <input value={q} onChange={(e) => setQ(e.target.value)}
         placeholder={chosen ? `${chosen.name} — type to change` : `Search ${kind} name`} />
       {shown.length > 0 && (
@@ -571,7 +695,7 @@ function PartyPicker({ c, kind, value, onChange }) {
       {!q && (
         <select value={value} onChange={(e) => onChange(Number(e.target.value))} style={{ marginTop: 6 }}>
           <option value="">— choose —</option>
-          {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          {list.map((p) => <option key={p.id} value={p.id}>{p.name}{lastOf(p)}</option>)}
         </select>
       )}
     </div>
@@ -588,6 +712,8 @@ function TxnForm({ c, type, close }) {
     : '';
 
   const [partyId, setPartyId] = useState(defaultParty);
+  const [ledgerId, setLedgerId] = useState('');
+  const ledger = type === 'expense' && ledgerId ? c.parties.find((p) => p.id === Number(ledgerId)) : null;
   const [amount, setAmount] = useState('');
   const [mode, setMode] = useState(fixedMode || (type === 'sale' ? 'cash' : type === 'supplier_payment' ? 'cash' : 'credit'));
   const [category, setCategory] = useState(CATS[0]);
@@ -605,8 +731,9 @@ function TxnForm({ c, type, close }) {
   const save = async () => {
     setBusy(true);
     const payload = {
-      type, date: c.date, partyId: needsParty ? Number(partyId) : null, amount: amt, mode,
-      category: (type === 'expense' || type === 'bank_deposit' || type === 'bank_withdraw')
+      type, date: c.date, partyId: needsParty ? Number(partyId) : ledger ? ledger.id : null, amount: amt, mode,
+      category: ledger ? ledger.name
+        : (type === 'expense' || type === 'bank_deposit' || type === 'bank_withdraw')
         ? (category === CATS[0] && type !== 'expense' ? 'Unnamed' : category)
         : type === 'wastage' ? (remarks || 'wastage') : null,
       ref, remarks,
@@ -658,6 +785,20 @@ function TxnForm({ c, type, close }) {
         )}
 
         {type === 'expense' && (
+          <>
+            <PartyPicker c={c} kind="expense" value={ledgerId} onChange={setLedgerId}
+              label="Ledger — chitty, rent… (optional)" />
+            {ledger && (
+              <p className="k" style={{ marginTop: -6, marginBottom: 12 }}>
+                Saved in the {ledger.name} ledger · <button className="pill" onClick={() => setLedgerId('')}>clear</button></p>
+            )}
+            {c.parties.every((p) => p.kind !== 'expense') && (
+              <p className="k" style={{ marginTop: -6, marginBottom: 12 }}>
+                No expense ledgers yet. Admin can add one: Reports → Add ledger.</p>
+            )}
+          </>
+        )}
+        {type === 'expense' && !ledger && (
           <div className="f"><label className="lbl">Category</label>
             <select value={category} onChange={(e) => setCategory(e.target.value)}>
               {CATS.map((x) => <option key={x}>{x}</option>)}
@@ -769,7 +910,7 @@ function SetupForm({ c, close }) {
         {needsParty && <PartyPicker c={c} kind={kind} value={partyId} onChange={setPartyId} />}
         {needsParty && kind === 'customer' &&
           <p className="k" style={{ marginTop: -6, marginBottom: 12 }}>
-            Add the lender under Books → Customers first if the name is not listed.</p>}
+            If the lender is not listed, ask the admin to add them (Reports → Add ledger).</p>}
 
         <div className="f"><label className="lbl">Amount</label>
           <input ref={amtRef} inputMode="decimal" autoFocus value={amount} placeholder="0"
@@ -808,7 +949,7 @@ function PartyForm({ c, close }) {
     <div className="sheet" onClick={close}>
       <div className="sheetin" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-          <div className="brand" style={{ fontSize: 18 }}>New name</div>
+          <div className="brand" style={{ fontSize: 18 }}>New ledger · admin</div>
           <button className="pill" onClick={close}>Close</button>
         </div>
         <div className="save-top">
@@ -817,20 +958,22 @@ function PartyForm({ c, close }) {
         </div>
         <div className="f"><label className="lbl">Type</label>
           <div className="tabs" style={{ padding: 0 }}>
-            {['supplier', 'customer'].map((k) => (
+            {['supplier', 'customer', 'expense'].map((k) => (
               <button key={k} type="button" className={'tab' + (kind === k ? ' on' : '')}
                 onClick={() => setKind(k)}>{k}</button>))}
           </div></div>
         <div className="f"><label className="lbl">Name</label>
           <input ref={nameRef} autoFocus value={name} onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && name.trim()) save(); }}
-            placeholder="e.g. ABC Vegetables" /></div>
-        <div className="grid2">
+            placeholder={kind === 'expense' ? 'e.g. Chitty, Rent, Electricity' : 'e.g. ABC Vegetables'} /></div>
+        {kind !== 'expense' && <div className="grid2">
           <div className="f"><label className="lbl">Phone</label>
             <input inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} /></div>
           <div className="f"><label className="lbl">Opening balance</label>
             <input inputMode="decimal" value={opening} onChange={(e) => setOpening(e.target.value)} placeholder="0" /></div>
-        </div>
+        </div>}
+        {kind === 'expense' && <p className="k" style={{ marginBottom: 12 }}>
+          Expense ledgers show in Entry → Expense. Every payment is kept under the ledger in Books → Expenses.</p>}
         <button className="btn ghost" onClick={close}>Done</button>
       </div>
     </div>
@@ -1593,16 +1736,21 @@ function Books(c) {
         <div className="card">
           <span className="lbl">{p.kind} ledger</span>
           <div className="brand" style={{ fontSize: 20 }}>{p.name}</div>
-          <div className="rowb" style={{ marginTop: 12 }}><span className="k">Opening</span><span className="v">{money(p.opening)}</span></div>
-          <div className="rowb"><b className="k" style={{ color: 'var(--chalk)' }}>Balance</b>
-            <b className="v" style={{ fontSize: 19 }}>{money(outstanding(c, open))}</b></div>
+          {p.kind === 'expense'
+            ? <div className="rowb" style={{ marginTop: 12 }}><b className="k" style={{ color: 'var(--chalk)' }}>Total paid</b>
+                <b className="v" style={{ fontSize: 19 }}>{money(rows.filter((t) => t.type === 'expense').reduce((a, t) => a + Number(t.amount), 0))}</b></div>
+            : <>
+              <div className="rowb" style={{ marginTop: 12 }}><span className="k">Opening</span><span className="v">{money(p.opening)}</span></div>
+              <div className="rowb"><b className="k" style={{ color: 'var(--chalk)' }}>Balance</b>
+                <b className="v" style={{ fontSize: 19 }}>{money(outstanding(c, open))}</b></div>
+            </>}
         </div>
         <div className="card">
           <span className="lbl">Transactions</span>
           {rows.length === 0 ? <p className="empty">No entries yet.</p> : rows.map((t) => (
             <div className="item" key={t.id}>
               <div><b style={{ fontSize: 14 }}>{LABEL[t.type]}</b>
-                <small>{dshow(t.date)} · {t.mode}{t.ref_no ? ' · ' + t.ref_no : ''}</small></div>
+                <small>{dshow(t.date)} · {t.mode}{t.ref_no ? ' · ' + t.ref_no : ''}{t.remarks ? ' · ' + t.remarks : ''}</small></div>
               <span className="v">{money(t.amount)}</span>
             </div>
           ))}
@@ -1611,32 +1759,15 @@ function Books(c) {
     );
   }
 
-  const list = c.parties.filter((p) => p.kind === view);
-  const total = list.reduce((a, p) => a + outstanding(c, p.id), 0);
-
   return (
     <>
       <div className="tabs" style={{ flexWrap: 'wrap' }}>
-        {[['ledger', 'Ledger'], ['budget', 'Budget'], ['shoppers', 'Shoppers'], ['reserve', 'Reserve'], ['supplier', 'Payable'], ['customer', 'Receivable'], ['orders', 'Orders'], ['items', 'Items'], ['bills', 'Bills']].map(([k, l]) => (
+        {[['ledger', 'Ledger'], ['budget', 'Budget'], ['shoppers', 'Shoppers'], ['reserve', 'Reserve'], ['supplier', 'Payable'], ['customer', 'Receivable'], ['expense', 'Expenses'], ['orders', 'Orders'], ['items', 'Items'], ['bills', 'Bills']].map(([k, l]) => (
           <button key={k} className={'tab' + (view === k ? ' on' : '')} onClick={() => setView(k)}>{l}</button>))}
       </div>
 
-      {(view === 'supplier' || view === 'customer') && (
-        <>
-          <div className="card">
-            <span className="lbl">Total {view === 'supplier' ? 'payable' : 'receivable'}</span>
-            <div className="big">{money(total)}</div>
-          </div>
-          <div className="card">
-            {list.length === 0 ? <p className="empty">Nothing here yet.</p> : list.map((p) => (
-              <button key={p.id} className="item" style={{ width: '100%', textAlign: 'left' }} onClick={() => setOpen(p.id)}>
-                <div><b style={{ fontSize: 15 }}>{p.name}</b><small>{p.phone || 'no phone'}</small></div>
-                <span className="v">{money(outstanding(c, p.id))}</span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
+      {(view === 'supplier' || view === 'customer' || view === 'expense') &&
+        <PartyList key={view} c={c} kind={view} onOpen={setOpen} />}
 
       {view === 'ledger' && <Ledger c={c} />}
 
@@ -1686,7 +1817,6 @@ function Books(c) {
 }
 
 /* ----------------------------- purchase budget ----------------------------- */
-const r100 = (x) => Math.round((Number(x) || 0) / 100) * 100;
 
 function Bar({ used, limit }) {
   const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
@@ -1703,33 +1833,19 @@ function Budget({ c }) {
   const admin = c.me.role === 'ADMIN';
   const [on, setOn] = useState(!!s.budget_on);
   const [pct, setPct] = useState(String(num(s.budget_pct) || 70));
-  const [daily, setDaily] = useState(String(Math.round(num(s.budget_daily))));
-  const [weekly, setWeekly] = useState(String(Math.round(num(s.budget_weekly))));
-  const [monthly, setMonthly] = useState(String(Math.round(num(s.budget_monthly))));
   const [edits, setEdits] = useState(null);
   const [showAll, setShowAll] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  // Average weekly sales over the last 28 days that had sales.
-  const from28 = addDays(c.date, -27);
-  const sale28 = c.live.filter((t) => t.type === 'sale' && t.date >= from28 && t.date <= c.date);
-  const saleDays = new Set(sale28.map((t) => t.date)).size || 1;
-  const avgWeek = sale28.reduce((a, t) => a + Number(t.amount), 0) / saleDays * 7;
-
-  const fromRule = () => {
-    const w = avgWeek * (num(pct) / 100);
-    setWeekly(String(r100(w))); setDaily(String(r100(w / 7))); setMonthly(String(r100(w * 30 / 7)));
-  };
+  const avg = salesAvg(c);
+  const lim = shopLimits(c);
+  const use = purchaseUse(c, null);
 
   const saveShop = async () => {
     setBusy(true);
-    await c.run('budget', { on, pct: num(pct), daily: num(daily), weekly: num(weekly), monthly: num(monthly) },
-      'Budget saved', true);
+    await c.run('budget', { on, pct: num(pct) }, 'Budget saved', true);
     setBusy(false);
   };
-
-  const lim = shopLimits(s);
-  const use = purchaseUse(c, null);
 
   // Each supplier's share of purchases over the last 60 days.
   const from60 = addDays(c.date, -59);
@@ -1740,56 +1856,47 @@ function Budget({ c }) {
       histTotal += Number(t.amount);
     }
   });
+  const histPct = (id) => (histTotal ? ((hist[id] || 0) / histTotal) * 100 : 0);
+
   const supp = c.parties.filter((p) => p.kind === 'supplier');
-  const saved = Object.fromEntries(supp.map((p) => [p.id, {
-    daily: String(Math.round(num(p.budget_daily))), weekly: String(Math.round(num(p.budget_weekly))),
-    monthly: String(Math.round(num(p.budget_monthly))),
-  }]));
+  const saved = Object.fromEntries(supp.map((p) => [p.id, num(p.budget_share) ? String(num(p.budget_share)) : '']));
   const rows = edits || saved;
   const list = supp
-    .map((p) => ({ p, h: hist[p.id] || 0, share: histTotal ? (hist[p.id] || 0) / histTotal : 0 }))
-    .filter((x) => showAll || x.h > 0 || hasLimit(partyLimits(x.p)))
-    .sort((a, b) => b.h - a.h);
+    .filter((p) => showAll || hist[p.id] > 0 || num(rows[p.id]) > 0)
+    .sort((a, b) => (num(rows[b.id]) - num(rows[a.id])) || ((hist[b.id] || 0) - (hist[a.id] || 0)));
+  const setTotal = Object.values(rows).reduce((a, v) => a + num(v), 0);
 
-  const setRow = (id, k, v) => setEdits({ ...rows, [id]: { ...rows[id], [k]: v } });
-
-  // Share the shop budget out by each supplier's share of the last 60 days.
-  const autoFill = () => {
+  const setRow = (id, v) => setEdits({ ...rows, [id]: v });
+  // Fill every supplier's % from its share of the last 60 days of purchases.
+  const fromHistory = () => {
     const next = { ...rows };
-    supp.forEach((p) => {
-      const sh = histTotal ? (hist[p.id] || 0) / histTotal : 0;
-      next[p.id] = sh > 0
-        ? { daily: String(r100(sh * num(daily))), weekly: String(r100(sh * num(weekly))),
-            monthly: String(r100(sh * num(monthly))) }
-        : { daily: '0', weekly: '0', monthly: '0' };
-    });
+    supp.forEach((p) => { const h = histPct(p.id); next[p.id] = h >= 0.1 ? String(Math.round(h * 10) / 10) : ''; });
     setEdits(next);
   };
-
-  const changed = edits ? Object.keys(edits).filter((id) =>
-    ['daily', 'weekly', 'monthly'].some((k) => num(edits[id][k]) !== num(saved[id]?.[k]))) : [];
-
+  const changed = edits ? Object.keys(edits).filter((id) => num(edits[id]) !== num(saved[id])) : [];
   const saveParties = async () => {
     setBusy(true);
-    const ok = await c.run('partyBudgets', {
-      rows: changed.map((id) => ({ id: Number(id), ...edits[id] })),
-    }, `${changed.length} supplier budgets saved`, true);
+    const ok = await c.run('partyBudgets', { rows: changed.map((id) => ({ id: Number(id), share: num(edits[id]) })) },
+      `${changed.length} supplier % saved`, true);
     if (ok) setEdits(null);
     setBusy(false);
   };
 
   const periods = [['ഇന്ന്', 'd', dshow(c.date)], ['ഈ ആഴ്ച', 'w', 'Mon–Sun'], ['ഈ മാസം', 'm', c.date.slice(0, 7)]];
-  const inp = { padding: '8px 8px', fontSize: 13, fontFamily: 'var(--mono)' };
 
   return (
     <>
       <div className="card">
         <span className="lbl">Purchase budget · {s.budget_on ? 'ON — over budget is blocked' : 'OFF'}</span>
+        <div className="rowb"><span className="k">സെയിൽസ് ശരാശരി / ദിവസം · കഴിഞ്ഞ 28 ദിവസം</span>
+          <span className="v">{money(avg)}</span></div>
+        <p className="k" style={{ marginBottom: 6 }}>
+          ബജറ്റ് = സെയിൽസിന്റെ {num(s.budget_pct) || 70}%. സെയിൽസ് മാറുന്നതനുസരിച്ച് ദിവസവും തനിയെ മാറും.</p>
         {periods.map(([l, k, sub]) => (
-          <div key={k} style={{ padding: '9px 0', borderTop: k === 'd' ? 'none' : '1px dashed var(--line)' }}>
+          <div key={k} style={{ padding: '9px 0', borderTop: '1px dashed var(--line)' }}>
             <div className="rowb" style={{ padding: 0 }}>
               <span className="k">{l} <small style={{ opacity: .7 }}>· {sub}</small></span>
-              <span className="v">{money(use[k])} / {lim[k] > 0 ? money(lim[k]) : 'no limit'}</span>
+              <span className="v">{money(use[k])} / {lim[k] > 0 ? money(lim[k]) : 'no sales yet'}</span>
             </div>
             {lim[k] > 0 && <>
               <Bar used={use[k]} limit={lim[k]} />
@@ -1802,64 +1909,60 @@ function Budget({ c }) {
 
       {admin && (
         <div className="card">
-          <span className="lbl">Budget മാറ്റുക · admin</span>
+          <span className="lbl">Budget rule · admin</span>
           <div className="f">
             <div className="tabs" style={{ padding: 0 }}>
               <button type="button" className={'tab' + (on ? ' on' : '')} onClick={() => setOn(true)}>ON — block</button>
               <button type="button" className={'tab' + (!on ? ' on' : '')} onClick={() => setOn(false)}>OFF</button>
             </div>
           </div>
-          <div className="rowb"><span className="k">കഴിഞ്ഞ 28 ദിവസം — ആഴ്ച ശരാശരി സെയിൽസ്</span>
-            <span className="v">{money(avgWeek)}</span></div>
-          <div className="grid2" style={{ alignItems: 'end' }}>
-            <div className="f"><label className="lbl">Purchase % of sales</label>
-              <input inputMode="decimal" value={pct} onChange={(e) => setPct(e.target.value)} /></div>
-            <div className="f"><button className="btn ghost" type="button" onClick={fromRule}>
-              Rule വെച്ച് കണക്കാക്കുക</button></div>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
-            <div className="f"><label className="lbl">ദിവസം</label>
-              <input inputMode="decimal" value={daily} onChange={(e) => setDaily(e.target.value)} /></div>
-            <div className="f"><label className="lbl">ആഴ്ച</label>
-              <input inputMode="decimal" value={weekly} onChange={(e) => setWeekly(e.target.value)} /></div>
-            <div className="f"><label className="lbl">മാസം</label>
-              <input inputMode="decimal" value={monthly} onChange={(e) => setMonthly(e.target.value)} /></div>
-          </div>
-          <p className="k" style={{ marginBottom: 12 }}>0 എന്ന് ഇട്ടാൽ ആ കാലയളവിന് limit ഇല്ല.</p>
-          <button className="btn" disabled={busy} onClick={saveShop}>{busy ? 'Saving…' : 'Save budget'}</button>
+          <div className="f"><label className="lbl">Purchase = സെയിൽസിന്റെ എത്ര %</label>
+            <input inputMode="decimal" value={pct} onChange={(e) => setPct(e.target.value)} /></div>
+          <p className="k" style={{ marginBottom: 12 }}>
+            ഇപ്പോഴത്തെ സെയിൽസ് വെച്ച്: ദിവസം {money(avg * num(pct) / 100)} · ആഴ്ച {money(avg * num(pct) / 100 * 7)}
+            {' '}· മാസം {money(avg * num(pct) / 100 * daysInMonth(c.date))}</p>
+          <button className="btn" disabled={busy} onClick={saveShop}>{busy ? 'Saving…' : 'Save'}</button>
         </div>
       )}
 
       <div className="card">
-        <span className="lbl">Party-wise budget · കഴിഞ്ഞ 60 ദിവസത്തെ share</span>
+        <span className="lbl">Party-wise budget · മൊത്തം ബജറ്റിന്റെ %</span>
+        <p className="k" style={{ marginBottom: 8 }}>
+          ഉദാ: മൊത്തം ബജറ്റ് ₹1,00,000, M E N Appu 26% → ₹26,000. % ഇടാത്ത supplier-ന് സ്വന്തം limit ഇല്ല,
+          കടയുടെ മൊത്തം ബജറ്റ് മാത്രം.</p>
         {admin && (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
-            <button className="pill" onClick={autoFill}>ചരിത്രം വെച്ച് നിറയ്ക്കുക</button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10, alignItems: 'center' }}>
+            <button className="pill" onClick={fromHistory}>ചരിത്രം വെച്ച് % നിറയ്ക്കുക</button>
             {edits && <button className="pill" onClick={() => setEdits(null)}>Undo changes</button>}
+            <span className="k" style={{ color: setTotal > 100.5 ? 'var(--beet)' : 'var(--muted)' }}>
+              ആകെ set ചെയ്തത് {Math.round(setTotal * 10) / 10}%{setTotal > 100.5 ? ' — 100% കൂടുതൽ' : ''}</span>
           </div>
         )}
-        {list.length === 0 ? <p className="empty">കഴിഞ്ഞ 60 ദിവസത്തിൽ purchase ഇല്ല.</p> : list.map(({ p, h, share }) => {
-          const r = rows[p.id] || { daily: '0', weekly: '0', monthly: '0' };
+        {list.length === 0 ? <p className="empty">കഴിഞ്ഞ 60 ദിവസത്തിൽ purchase ഇല്ല.</p> : list.map((p) => {
+          const sh = num(rows[p.id]) / 100;
+          const pl = { d: lim.d * sh, w: lim.w * sh, m: lim.m * sh };
           const u = purchaseUse(c, p.id);
-          const pl = partyLimits(p);
           return (
             <div key={p.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--line)' }}>
-              <div className="rowb" style={{ padding: 0 }}>
-                <b style={{ fontSize: 14 }}>{p.name}</b>
-                <span className="v" style={{ fontSize: 12 }}>{(share * 100).toFixed(1)}% · {money(h)}</span>
-              </div>
-              <small className="k">
-                ഇന്ന് {money(u.d)}{pl.d ? ' / ' + money(pl.d) : ''} · ആഴ്ച {money(u.w)}{pl.w ? ' / ' + money(pl.w) : ''}
-                {' '}· മാസം {money(u.m)}{pl.m ? ' / ' + money(pl.m) : ''}
-              </small>
-              {admin && (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6, marginTop: 6 }}>
-                  {[['daily', 'ദിവസം'], ['weekly', 'ആഴ്ച'], ['monthly', 'മാസം']].map(([k, l]) => (
-                    <input key={k} inputMode="decimal" style={inp} placeholder={l} aria-label={l}
-                      value={r[k] === '0' ? '' : r[k]} onChange={(e) => setRow(p.id, k, e.target.value || '0')} />
-                  ))}
+              <div className="rowb" style={{ padding: 0, alignItems: 'center' }}>
+                <div style={{ minWidth: 0 }}>
+                  <b style={{ fontSize: 14 }}>{p.name}</b>
+                  <small className="k" style={{ display: 'block' }}>ചരിത്രം {histPct(p.id).toFixed(1)}% · {money(hist[p.id] || 0)}</small>
                 </div>
-              )}
+                {admin
+                  ? <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <input inputMode="decimal" aria-label={p.name + ' %'} placeholder="%"
+                        style={{ width: 70, padding: '8px', fontSize: 14, fontFamily: 'var(--mono)', textAlign: 'right' }}
+                        value={rows[p.id] || ''} onChange={(e) => setRow(p.id, e.target.value)} />
+                      <span className="k">%</span>
+                    </div>
+                  : <span className="v">{sh ? (sh * 100).toFixed(1) + '%' : '—'}</span>}
+              </div>
+              {sh > 0
+                ? <small className="k">
+                    ഇന്ന് {money(u.d)} / {money(pl.d)} · ആഴ്ച {money(u.w)} / {money(pl.w)} · മാസം {money(u.m)} / {money(pl.m)}
+                  </small>
+                : <small className="k">ഇന്ന് {money(u.d)} · ആഴ്ച {money(u.w)} · മാസം {money(u.m)} · limit ഇല്ല</small>}
             </div>
           );
         })}
@@ -1867,11 +1970,8 @@ function Budget({ c }) {
           {showAll ? 'Purchase ഉള്ളവ മാത്രം' : 'എല്ലാ supplier-ഉം കാണിക്കുക'}</button>
         {admin && changed.length > 0 && (
           <button className="btn" style={{ marginTop: 12 }} disabled={busy} onClick={saveParties}>
-            {busy ? 'Saving…' : `Save ${changed.length} supplier budgets`}</button>
+            {busy ? 'Saving…' : `Save ${changed.length} supplier %`}</button>
         )}
-        <p className="k" style={{ marginTop: 10 }}>
-          ഒഴിച്ചിട്ടാൽ ആ supplier-ന് limit ഇല്ല. കടയുടെ മൊത്തം ബജറ്റ് എപ്പോഴും ബാധകമാണ്.
-        </p>
       </div>
     </>
   );
@@ -2318,6 +2418,16 @@ function Reports(c) {
         {[['day', 'This day'], ['week', 'Last 7 days'], ['month', 'This month']].map(([k, l]) => (
           <button key={k} className={'tab' + (range === k ? ' on' : '')} onClick={() => setRange(k)}>{l}</button>))}
       </div>
+
+      {c.me.role === 'ADMIN' && (
+        <div className="card">
+          <span className="lbl">Ledgers · admin only</span>
+          <p className="k" style={{ marginBottom: 10 }}>
+            Suppliers {c.parties.filter((p) => p.kind === 'supplier').length} · customers {c.parties.filter((p) => p.kind === 'customer').length}
+            {' '}· expense ledgers {c.parties.filter((p) => p.kind === 'expense').length}</p>
+          <button className="btn" onClick={() => c.setSheet('party')}>Add ledger — supplier, customer or expense</button>
+        </div>
+      )}
 
       <div className="card">
         <span className="lbl">{dshow(from)} → {dshow(c.date)}</span>
