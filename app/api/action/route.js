@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { sql, getUser, log, hashPin, checkPin } from '../../../lib/db';
+import { budgetCheck } from '../../../lib/budget';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,6 +12,18 @@ const bad = (msg) => NextResponse.json({ error: msg }, { status: 400 });
 const istToday = () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
 
 const SETUP_TYPES = ['opening_purchase', 'investment', 'renovation', 'loan_in', 'loan_repay'];
+
+// Purchase budget: blocks a purchase that would cross the shop's or the supplier's budget.
+// Only an admin may save over it, and only after saying so (overBudget: true).
+async function budgetBlock(me, payload, date, partyId, amount) {
+  const msg = await budgetCheck(date, partyId || null, amount);
+  if (!msg) return null;
+  if (payload.overBudget === true && me.role === 'ADMIN') {
+    await log(me.name, 'Over budget: ' + msg.replace('BUDGET: ', ''));
+    return null;
+  }
+  return msg;
+}
 
 function dateAllowed(me, date) {
   const t = istToday();
@@ -42,6 +55,10 @@ export async function POST(req) {
         if (SETUP_TYPES.includes(type)) return bad('Use the Setup screen for opening entries.');
         const err = dateAllowed(me, date);
         if (err) return bad(err);
+        if (type === 'purchase') {
+          const block = await budgetBlock(me, payload, date, payload.partyId, amt);
+          if (block) return bad(block);
+        }
         const mode = type === 'expense' ? 'cash'
           : type === 'wastage' ? 'none'
           : (type === 'bank_deposit' || type === 'bank_withdraw') ? 'cash'
@@ -72,6 +89,10 @@ export async function POST(req) {
 
         const total = lines.reduce((a, l) => a + Number(l.qty) * Number(l.rate), 0);
         if (!(total > 0)) return bad('The bill comes to zero.');
+        if (kind === 'purchase') {
+          const block = await budgetBlock(me, payload, payload.date, payload.partyId, total);
+          if (block) return bad(block);
+        }
 
         const mode = payload.mode === 'credit' ? 'credit' : 'cash';
         const rows = await sql`
@@ -310,6 +331,35 @@ export async function POST(req) {
         return ok();
       }
 
+      /* --------------------------- purchase budget ------------------------- */
+      case 'budget': {
+        if (me.role !== 'ADMIN') return bad('Only an admin can change the purchase budget.');
+        const v = (x) => Math.max(0, Math.round(Number(x) || 0));
+        const pct = Math.min(100, Math.max(1, Number(payload.pct) || 70));
+        await sql`
+          UPDATE settings SET budget_on = ${payload.on === true},
+            budget_daily = ${v(payload.daily)}, budget_weekly = ${v(payload.weekly)},
+            budget_monthly = ${v(payload.monthly)}, budget_pct = ${pct}
+          WHERE id = 1`;
+        await log(me.name, `Purchase budget ${payload.on === true ? 'ON' : 'OFF'}: day ${money(v(payload.daily))}, ` +
+          `week ${money(v(payload.weekly))}, month ${money(v(payload.monthly))}`);
+        return ok();
+      }
+
+      case 'partyBudgets': {
+        if (me.role !== 'ADMIN') return bad('Only an admin can change supplier budgets.');
+        const list = Array.isArray(payload.rows) ? payload.rows : [];
+        const v = (x) => Math.max(0, Math.round(Number(x) || 0));
+        for (const r of list) {
+          await sql`
+            UPDATE parties SET budget_daily = ${v(r.daily)}, budget_weekly = ${v(r.weekly)},
+              budget_monthly = ${v(r.monthly)}
+            WHERE id = ${Number(r.id)} AND kind = 'supplier'`;
+        }
+        await log(me.name, `Updated supplier budgets for ${list.length} suppliers`);
+        return ok();
+      }
+
       /* --------------------------------- staff ----------------------------- */
       case 'changePin': {
         const rows = await sql`SELECT * FROM users WHERE id = ${me.id}`;
@@ -368,6 +418,13 @@ export async function POST(req) {
         let done = 0;
         for (const r of rows) {
           if (!(Number(r.amount) > 0)) continue;
+          if (r.type === 'purchase') {
+            const block = await budgetBlock(me, payload, r.date, r.partyId, Number(r.amount));
+            if (block) {
+              await log(me.name, `Bulk uploaded ${done} entries, stopped by purchase budget`);
+              return bad(`${done} entries saved. Row ${rows.indexOf(r) + 1} stopped — ${block}`);
+            }
+          }
           await insertEntry(me, { ...r, remarks: r.remarks || 'bulk upload' });
           done++;
         }

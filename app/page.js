@@ -48,6 +48,89 @@ const post = async (action, payload) => {
   return j;
 };
 
+/* ------------------------------ purchase budget --------------------------- */
+const num = (x) => Number(x) || 0;
+const addDays = (d, n) => {
+  const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n);
+  return x.toISOString().slice(0, 10);
+};
+// Weeks run Monday to Sunday, the same as the server.
+const weekStart = (d) => {
+  const x = new Date(d + 'T00:00:00Z');
+  return addDays(d, -((x.getUTCDay() + 6) % 7));
+};
+
+// Purchases entered for the selected day, its week and its month (optionally one supplier).
+function purchaseUse(c, partyId) {
+  const ws = weekStart(c.date), we = addDays(ws, 6), mk = c.date.slice(0, 7);
+  let d = 0, w = 0, m = 0;
+  for (const t of c.live) {
+    if (t.type !== 'purchase') continue;
+    if (partyId && t.party_id !== partyId) continue;
+    const a = Number(t.amount);
+    if (t.date === c.date) d += a;
+    if (t.date >= ws && t.date <= we) w += a;
+    if (t.date.slice(0, 7) === mk) m += a;
+  }
+  return { d, w, m };
+}
+
+const shopLimits = (s) => ({ d: num(s.budget_daily), w: num(s.budget_weekly), m: num(s.budget_monthly) });
+const partyLimits = (p) => ({ d: num(p?.budget_daily), w: num(p?.budget_weekly), m: num(p?.budget_monthly) });
+const hasLimit = (l) => l.d > 0 || l.w > 0 || l.m > 0;
+
+// Save a purchase. When it crosses the budget, staff are told why and nothing is saved;
+// an admin is asked, and may save it anyway.
+async function postPurchase(c, action, payload) {
+  try { return await post(action, payload); }
+  catch (e) {
+    const m = String(e.message || '');
+    if (!m.startsWith('BUDGET:')) throw e;
+    const text = m.replace('BUDGET: ', '');
+    if (c.me.role === 'ADMIN') {
+      if (window.confirm(text + '\n\nAdmin: ബജറ്റ് കഴിഞ്ഞാലും ഇത് save ചെയ്യണോ?')) {
+        return await post(action, { ...payload, overBudget: true });
+      }
+      throw new Error('Not saved — over budget.');
+    }
+    window.alert('Purchase block ചെയ്തു\n\n' + text + '\n\nAdmin-നോട് പറയുക.');
+    throw new Error('Not saved — over budget.');
+  }
+}
+
+// What is left of the budget, shown on the purchase forms.
+function BudgetHint({ c, partyId, amt }) {
+  if (!c.settings.budget_on) return null;
+  const lines = [];
+  const add = (who, lim, use) => {
+    const parts = [['ഇന്ന്', 'd'], ['ആഴ്ച', 'w'], ['മാസം', 'm']]
+      .filter(([, k]) => lim[k] > 0)
+      .map(([l, k]) => ({ l, left: lim[k] - use[k] }));
+    if (parts.length) lines.push({ who, parts });
+  };
+  add('കട', shopLimits(c.settings), purchaseUse(c, null));
+  const p = partyId ? c.parties.find((x) => x.id === partyId) : null;
+  if (p && hasLimit(partyLimits(p))) add(p.name, partyLimits(p), purchaseUse(c, partyId));
+  if (!lines.length) return null;
+  return (
+    <div className="card" style={{ marginTop: 0, marginBottom: 14, padding: 12 }}>
+      <span className="lbl">Purchase budget ബാക്കി</span>
+      {lines.map((x) => (
+        <div className="rowb" key={x.who} style={{ padding: '6px 0' }}>
+          <span className="k">{x.who}</span>
+          <span className="v" style={{ fontSize: 13 }}>
+            {x.parts.map((q, i) => (
+              <span key={q.l} style={{ color: q.left - (amt || 0) < 0 ? 'var(--beet)' : 'var(--leaf)' }}>
+                {i ? ' · ' : ''}{q.l} {money(q.left)}
+              </span>
+            ))}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /* One screen failing must never take the whole app down. */
 class Guard extends React.Component {
   constructor(p) { super(p); this.state = { err: null }; }
@@ -110,8 +193,8 @@ export default function Page() {
   }, [refresh]);
 
   const run = async (action, payload, msg, keepOpen) => {
-    try { await post(action, payload); await refresh(); if (msg) say(msg); if (!keepOpen) setSheet(null); }
-    catch (e) { say(e.message); }
+    try { await post(action, payload); await refresh(); if (msg) say(msg); if (!keepOpen) setSheet(null); return true; }
+    catch (e) { say(e.message); return false; }
   };
 
   if (signedOut) return <Login onIn={refresh} />;
@@ -192,7 +275,7 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v23</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v24</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
@@ -521,14 +604,22 @@ function TxnForm({ c, type, close }) {
 
   const save = async () => {
     setBusy(true);
-    await c.run('entry', {
+    const payload = {
       type, date: c.date, partyId: needsParty ? Number(partyId) : null, amount: amt, mode,
       category: (type === 'expense' || type === 'bank_deposit' || type === 'bank_withdraw')
         ? (category === CATS[0] && type !== 'expense' ? 'Unnamed' : category)
         : type === 'wastage' ? (remarks || 'wastage') : null,
       ref, remarks,
-    }, null, true);
+    };
+    let done;
+    if (type === 'purchase') {
+      try { await postPurchase(c, 'entry', payload); await c.refresh(); done = true; }
+      catch (e) { c.say(e.message); done = false; }
+    } else {
+      done = await c.run('entry', payload, null, true);
+    }
     setBusy(false);
+    if (!done) return;                   // keep what was typed, so it can be fixed
     setSaved((n) => n + 1); setLastAmt(amt);
     setAmount(''); setRef(''); setRemarks('');
     amountRef.current?.focus();          // straight back to the amount for the next one
@@ -557,6 +648,8 @@ function TxnForm({ c, type, close }) {
               <> → after this <span className="v">{money(out - amt)}</span></>}
           </p>
         )}
+
+        {type === 'purchase' && <BudgetHint c={c} partyId={partyId ? Number(partyId) : null} amt={amt} />}
 
         {(type === 'bank_deposit' || type === 'bank_withdraw') && (
           <div className="f"><label className="lbl">Kept with — bank or person</label>
@@ -1048,11 +1141,12 @@ function ItemBill({ c, kind, close }) {
     if (kind === 'purchase' && !partyId) { c.say('Choose the supplier first.'); return; }
     setBusy(true);
     try {
-      const r = await post('bill_doc', {
+      const body = {
         kind, date: c.date,
         lines: cart.map((l) => ({ itemId: l.itemId, qty: l.qty, rate: l.rate, saleRate: l.saleRate })),
         custName, phone, partyId: kind === 'purchase' ? Number(partyId) : null, mode,
-      });
+      };
+      const r = kind === 'purchase' ? await postPurchase(c, 'bill_doc', body) : await post('bill_doc', body);
       setDocId(r.docId);
       await c.refresh();
       setStage('done');
@@ -1523,7 +1617,7 @@ function Books(c) {
   return (
     <>
       <div className="tabs">
-        {[['ledger', 'Ledger'], ['shoppers', 'Shoppers'], ['reserve', 'Reserve'], ['supplier', 'Payable'], ['customer', 'Receivable'], ['orders', 'Orders'], ['items', 'Items'], ['bills', 'Bills']].map(([k, l]) => (
+        {[['ledger', 'Ledger'], ['shoppers', 'Shoppers'], ['reserve', 'Reserve'], ['supplier', 'Payable'], ['customer', 'Receivable'], ['orders', 'Orders'], ['items', 'Items'], ['bills', 'Bills'], ['budget', 'Budget']].map(([k, l]) => (
           <button key={k} className={'tab' + (view === k ? ' on' : '')} onClick={() => setView(k)}>{l}</button>))}
       </div>
 
@@ -1551,6 +1645,8 @@ function Books(c) {
       {view === 'reserve' && <Reserve c={c} />}
 
       {view === 'orders' && <Orders c={c} />}
+
+      {view === 'budget' && <Budget c={c} />}
 
       {view === 'items' && (
         <div className="card">
@@ -1585,6 +1681,198 @@ function Books(c) {
           })}
         </div>
       )}
+    </>
+  );
+}
+
+/* ----------------------------- purchase budget ----------------------------- */
+const r100 = (x) => Math.round((Number(x) || 0) / 100) * 100;
+
+function Bar({ used, limit }) {
+  const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
+  const col = used > limit ? 'var(--beet)' : pct > 85 ? 'var(--mango)' : 'var(--leaf)';
+  return (
+    <div style={{ height: 6, background: 'var(--line)', borderRadius: 99, marginTop: 6, overflow: 'hidden' }}>
+      <div style={{ width: pct + '%', height: '100%', background: col }} />
+    </div>
+  );
+}
+
+function Budget({ c }) {
+  const s = c.settings;
+  const admin = c.me.role === 'ADMIN';
+  const [on, setOn] = useState(!!s.budget_on);
+  const [pct, setPct] = useState(String(num(s.budget_pct) || 70));
+  const [daily, setDaily] = useState(String(Math.round(num(s.budget_daily))));
+  const [weekly, setWeekly] = useState(String(Math.round(num(s.budget_weekly))));
+  const [monthly, setMonthly] = useState(String(Math.round(num(s.budget_monthly))));
+  const [edits, setEdits] = useState(null);
+  const [showAll, setShowAll] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  // Average weekly sales over the last 28 days that had sales.
+  const from28 = addDays(c.date, -27);
+  const sale28 = c.live.filter((t) => t.type === 'sale' && t.date >= from28 && t.date <= c.date);
+  const saleDays = new Set(sale28.map((t) => t.date)).size || 1;
+  const avgWeek = sale28.reduce((a, t) => a + Number(t.amount), 0) / saleDays * 7;
+
+  const fromRule = () => {
+    const w = avgWeek * (num(pct) / 100);
+    setWeekly(String(r100(w))); setDaily(String(r100(w / 7))); setMonthly(String(r100(w * 30 / 7)));
+  };
+
+  const saveShop = async () => {
+    setBusy(true);
+    await c.run('budget', { on, pct: num(pct), daily: num(daily), weekly: num(weekly), monthly: num(monthly) },
+      'Budget saved', true);
+    setBusy(false);
+  };
+
+  const lim = shopLimits(s);
+  const use = purchaseUse(c, null);
+
+  // Each supplier's share of purchases over the last 60 days.
+  const from60 = addDays(c.date, -59);
+  const hist = {}; let histTotal = 0;
+  c.live.forEach((t) => {
+    if (t.type === 'purchase' && t.party_id && t.date >= from60 && t.date <= c.date) {
+      hist[t.party_id] = (hist[t.party_id] || 0) + Number(t.amount);
+      histTotal += Number(t.amount);
+    }
+  });
+  const supp = c.parties.filter((p) => p.kind === 'supplier');
+  const saved = Object.fromEntries(supp.map((p) => [p.id, {
+    daily: String(Math.round(num(p.budget_daily))), weekly: String(Math.round(num(p.budget_weekly))),
+    monthly: String(Math.round(num(p.budget_monthly))),
+  }]));
+  const rows = edits || saved;
+  const list = supp
+    .map((p) => ({ p, h: hist[p.id] || 0, share: histTotal ? (hist[p.id] || 0) / histTotal : 0 }))
+    .filter((x) => showAll || x.h > 0 || hasLimit(partyLimits(x.p)))
+    .sort((a, b) => b.h - a.h);
+
+  const setRow = (id, k, v) => setEdits({ ...rows, [id]: { ...rows[id], [k]: v } });
+
+  // Share the shop budget out by each supplier's share of the last 60 days.
+  const autoFill = () => {
+    const next = { ...rows };
+    supp.forEach((p) => {
+      const sh = histTotal ? (hist[p.id] || 0) / histTotal : 0;
+      next[p.id] = sh > 0
+        ? { daily: String(r100(sh * num(daily))), weekly: String(r100(sh * num(weekly))),
+            monthly: String(r100(sh * num(monthly))) }
+        : { daily: '0', weekly: '0', monthly: '0' };
+    });
+    setEdits(next);
+  };
+
+  const changed = edits ? Object.keys(edits).filter((id) =>
+    ['daily', 'weekly', 'monthly'].some((k) => num(edits[id][k]) !== num(saved[id]?.[k]))) : [];
+
+  const saveParties = async () => {
+    setBusy(true);
+    const ok = await c.run('partyBudgets', {
+      rows: changed.map((id) => ({ id: Number(id), ...edits[id] })),
+    }, `${changed.length} supplier budgets saved`, true);
+    if (ok) setEdits(null);
+    setBusy(false);
+  };
+
+  const periods = [['ഇന്ന്', 'd', dshow(c.date)], ['ഈ ആഴ്ച', 'w', 'Mon–Sun'], ['ഈ മാസം', 'm', c.date.slice(0, 7)]];
+  const inp = { padding: '8px 8px', fontSize: 13, fontFamily: 'var(--mono)' };
+
+  return (
+    <>
+      <div className="card">
+        <span className="lbl">Purchase budget · {s.budget_on ? 'ON — over budget is blocked' : 'OFF'}</span>
+        {periods.map(([l, k, sub]) => (
+          <div key={k} style={{ padding: '9px 0', borderTop: k === 'd' ? 'none' : '1px dashed var(--line)' }}>
+            <div className="rowb" style={{ padding: 0 }}>
+              <span className="k">{l} <small style={{ opacity: .7 }}>· {sub}</small></span>
+              <span className="v">{money(use[k])} / {lim[k] > 0 ? money(lim[k]) : 'no limit'}</span>
+            </div>
+            {lim[k] > 0 && <>
+              <Bar used={use[k]} limit={lim[k]} />
+              <p className="k" style={{ marginTop: 4, color: use[k] > lim[k] ? 'var(--beet)' : 'var(--leaf)' }}>
+                {use[k] > lim[k] ? `${money(use[k] - lim[k])} കൂടുതൽ` : `ബാക്കി ${money(lim[k] - use[k])}`}</p>
+            </>}
+          </div>
+        ))}
+      </div>
+
+      {admin && (
+        <div className="card">
+          <span className="lbl">Budget മാറ്റുക · admin</span>
+          <div className="f">
+            <div className="tabs" style={{ padding: 0 }}>
+              <button type="button" className={'tab' + (on ? ' on' : '')} onClick={() => setOn(true)}>ON — block</button>
+              <button type="button" className={'tab' + (!on ? ' on' : '')} onClick={() => setOn(false)}>OFF</button>
+            </div>
+          </div>
+          <div className="rowb"><span className="k">കഴിഞ്ഞ 28 ദിവസം — ആഴ്ച ശരാശരി സെയിൽസ്</span>
+            <span className="v">{money(avgWeek)}</span></div>
+          <div className="grid2" style={{ alignItems: 'end' }}>
+            <div className="f"><label className="lbl">Purchase % of sales</label>
+              <input inputMode="decimal" value={pct} onChange={(e) => setPct(e.target.value)} /></div>
+            <div className="f"><button className="btn ghost" type="button" onClick={fromRule}>
+              Rule വെച്ച് കണക്കാക്കുക</button></div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+            <div className="f"><label className="lbl">ദിവസം</label>
+              <input inputMode="decimal" value={daily} onChange={(e) => setDaily(e.target.value)} /></div>
+            <div className="f"><label className="lbl">ആഴ്ച</label>
+              <input inputMode="decimal" value={weekly} onChange={(e) => setWeekly(e.target.value)} /></div>
+            <div className="f"><label className="lbl">മാസം</label>
+              <input inputMode="decimal" value={monthly} onChange={(e) => setMonthly(e.target.value)} /></div>
+          </div>
+          <p className="k" style={{ marginBottom: 12 }}>0 എന്ന് ഇട്ടാൽ ആ കാലയളവിന് limit ഇല്ല.</p>
+          <button className="btn" disabled={busy} onClick={saveShop}>{busy ? 'Saving…' : 'Save budget'}</button>
+        </div>
+      )}
+
+      <div className="card">
+        <span className="lbl">Party-wise budget · കഴിഞ്ഞ 60 ദിവസത്തെ share</span>
+        {admin && (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+            <button className="pill" onClick={autoFill}>ചരിത്രം വെച്ച് നിറയ്ക്കുക</button>
+            {edits && <button className="pill" onClick={() => setEdits(null)}>Undo changes</button>}
+          </div>
+        )}
+        {list.length === 0 ? <p className="empty">കഴിഞ്ഞ 60 ദിവസത്തിൽ purchase ഇല്ല.</p> : list.map(({ p, h, share }) => {
+          const r = rows[p.id] || { daily: '0', weekly: '0', monthly: '0' };
+          const u = purchaseUse(c, p.id);
+          const pl = partyLimits(p);
+          return (
+            <div key={p.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--line)' }}>
+              <div className="rowb" style={{ padding: 0 }}>
+                <b style={{ fontSize: 14 }}>{p.name}</b>
+                <span className="v" style={{ fontSize: 12 }}>{(share * 100).toFixed(1)}% · {money(h)}</span>
+              </div>
+              <small className="k">
+                ഇന്ന് {money(u.d)}{pl.d ? ' / ' + money(pl.d) : ''} · ആഴ്ച {money(u.w)}{pl.w ? ' / ' + money(pl.w) : ''}
+                {' '}· മാസം {money(u.m)}{pl.m ? ' / ' + money(pl.m) : ''}
+              </small>
+              {admin && (
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6, marginTop: 6 }}>
+                  {[['daily', 'ദിവസം'], ['weekly', 'ആഴ്ച'], ['monthly', 'മാസം']].map(([k, l]) => (
+                    <input key={k} inputMode="decimal" style={inp} placeholder={l} aria-label={l}
+                      value={r[k] === '0' ? '' : r[k]} onChange={(e) => setRow(p.id, k, e.target.value || '0')} />
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        <button className="pill" style={{ marginTop: 10 }} onClick={() => setShowAll(!showAll)}>
+          {showAll ? 'Purchase ഉള്ളവ മാത്രം' : 'എല്ലാ supplier-ഉം കാണിക്കുക'}</button>
+        {admin && changed.length > 0 && (
+          <button className="btn" style={{ marginTop: 12 }} disabled={busy} onClick={saveParties}>
+            {busy ? 'Saving…' : `Save ${changed.length} supplier budgets`}</button>
+        )}
+        <p className="k" style={{ marginTop: 10 }}>
+          ഒഴിച്ചിട്ടാൽ ആ supplier-ന് limit ഇല്ല. കടയുടെ മൊത്തം ബജറ്റ് എപ്പോഴും ബാധകമാണ്.
+        </p>
+      </div>
     </>
   );
 }

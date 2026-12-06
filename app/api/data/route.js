@@ -8,7 +8,8 @@ export async function GET() {
   if (!me) return NextResponse.json({ error: 'Not signed in' }, { status: 401 });
   try {
     const [parties, entries, closings, audit, settings, users, items, orders, bills, stock, pricing, docs, customers] = await Promise.all([
-      sql`SELECT id, kind, name, phone, opening FROM parties WHERE is_active ORDER BY name`,
+      sql`SELECT id, kind, name, phone, opening, budget_daily, budget_weekly, budget_monthly
+             FROM parties WHERE is_active ORDER BY name`,
       sql`SELECT id, type, biz_date::text AS date, party_id, amount, mode, category, ref_no, remarks,
                  created_by, is_setup
             FROM entries ORDER BY biz_date DESC, id DESC LIMIT 80000`,
