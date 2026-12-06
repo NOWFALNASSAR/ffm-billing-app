@@ -13,7 +13,7 @@ async function stamp() {
       (SELECT count(*) || ':' || coalesce(max(id), 0) || ':' || coalesce(sum(amount), 0) FROM entries),
       (SELECT coalesce(max(id), 0) FROM audit),
       (SELECT count(*) || ':' || coalesce(max(closed_at)::text, '') || ':' || coalesce(string_agg(status, '' ORDER BY biz_date), '') FROM closings),
-      (SELECT count(*) || ':' || coalesce(max(id), 0) || ':' || coalesce(sum(budget_share), 0) || ':' || count(*) FILTER (WHERE is_active) FROM parties),
+      (SELECT count(*) || ':' || coalesce(max(id), 0) || ':' || coalesce(sum(budget_share), 0) || ':' || coalesce(sum(budget_daily + budget_weekly + budget_monthly), 0) || ':' || count(*) FILTER (WHERE is_active) FROM parties),
       (SELECT count(*) || ':' || coalesce(max(id), 0) || ':' || coalesce(sum(sale_rate + cost_rate), 0) || ':' || count(*) FILTER (WHERE is_active) FROM items),
       (SELECT count(*) || ':' || coalesce(sum(qty_received), 0) || ':' || count(*) FILTER (WHERE status IN ('OPEN','PARTIAL')) FROM orders),
       (SELECT count(*) || ':' || coalesce(max(id), 0) FROM bills),
@@ -52,6 +52,7 @@ export async function GET(req) {
     const [parties, entries, base, closings, audit, settings, users, items, orders, bills, stock, pricing, docs, customers] = await Promise.all([
       // Balances and last dates come from the whole history, worked out in one query.
       sql`SELECT p.id, p.kind, p.name, p.phone, p.opening, p.budget_share,
+                 p.budget_daily, p.budget_weekly, p.budget_monthly,
                  p.opening + COALESCE(SUM(CASE
                    WHEN e.type IN ('purchase','opening_purchase') AND e.mode = 'credit' THEN e.amount
                    WHEN e.type = 'purchase_return' AND e.mode = 'credit' THEN -e.amount

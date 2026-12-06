@@ -88,19 +88,25 @@ function salesAvg(c) {
   }
   return days.size ? tot / days.size : 0;
 }
-// Shop budget = budget % of sales. It moves with sales by itself.
+const hasLimit = (l) => l.d > 0 || l.w > 0 || l.m > 0;
+const fixedOf = (x) => ({ d: num(x?.budget_daily), w: num(x?.budget_weekly), m: num(x?.budget_monthly) });
+// Shop budget: fixed ₹ amounts if the admin typed them, otherwise % of sales (moves with sales by itself).
+const shopIsFixed = (c) => hasLimit(fixedOf(c.settings));
 function shopLimits(c) {
+  if (shopIsFixed(c)) return fixedOf(c.settings);
   const d = salesAvg(c) * (num(c.settings.budget_pct) || 70) / 100;
   return { d, w: d * 7, m: d * daysInMonth(c.date) };
 }
-// Supplier budget = the supplier's % share of the shop budget.
+// Supplier budget: fixed ₹ amounts, or a % share of the shop budget.
+const partyIsFixed = (p) => hasLimit(fixedOf(p));
 function partyLimits(c, p) {
+  if (partyIsFixed(p)) return fixedOf(p);
   const sh = num(p?.budget_share) / 100;
   if (!(sh > 0)) return { d: 0, w: 0, m: 0 };
   const s = shopLimits(c);
   return { d: s.d * sh, w: s.w * sh, m: s.m * sh };
 }
-const hasLimit = (l) => l.d > 0 || l.w > 0 || l.m > 0;
+const budgetTag = (p) => partyIsFixed(p) ? '₹ fixed' : num(p?.budget_share) > 0 ? num(p.budget_share) + '%' : '';
 
 // Save a purchase. When it crosses the budget, staff are told why and nothing is saved;
 // an admin is asked, and may save it anyway.
@@ -121,33 +127,40 @@ async function postPurchase(c, action, payload) {
   }
 }
 
-// What is left of the budget, shown on the purchase forms.
+// The budget on the purchase forms: limit, used, and what is left — shown whether it is ON or OFF.
 function BudgetHint({ c, partyId, amt }) {
-  if (!c.settings.budget_on) return null;
-  const lines = [];
-  const add = (who, lim, use) => {
-    const parts = [['ഇന്ന്', 'd'], ['ആഴ്ച', 'w'], ['മാസം', 'm']]
-      .filter(([, k]) => lim[k] > 0)
-      .map(([l, k]) => ({ l, left: lim[k] - use[k] }));
-    if (parts.length) lines.push({ who, parts });
-  };
+  const on = !!c.settings.budget_on;
+  const rows = [];
+  const add = (who, lim, use) => { if (hasLimit(lim)) rows.push({ who, lim, use }); };
   add('കട', shopLimits(c), purchaseUse(c, null));
   const p = partyId ? c.parties.find((x) => x.id === partyId) : null;
-  if (p && hasLimit(partyLimits(c, p))) add(p.name + ` (${num(p.budget_share)}%)`, partyLimits(c, p), purchaseUse(c, partyId));
-  if (!lines.length) return null;
+  if (p) add(p.name + (budgetTag(p) ? ` · ${budgetTag(p)}` : ''), partyLimits(c, p), purchaseUse(c, partyId));
+  if (!rows.length) return null;
+  const a = amt || 0;
   return (
     <div className="card" style={{ marginTop: 0, marginBottom: 14, padding: 12 }}>
-      <span className="lbl">Purchase budget ബാക്കി</span>
-      {lines.map((x) => (
-        <div className="rowb" key={x.who} style={{ padding: '6px 0' }}>
-          <span className="k">{x.who}</span>
-          <span className="v" style={{ fontSize: 13 }}>
-            {x.parts.map((q, i) => (
-              <span key={q.l} style={{ color: q.left - (amt || 0) < 0 ? 'var(--beet)' : 'var(--leaf)' }}>
-                {i ? ' · ' : ''}{q.l} {money(q.left)}
-              </span>
-            ))}
-          </span>
+      <span className="lbl">Purchase budget · {on ? 'ON — കടന്നാൽ block' : 'OFF — കാണിക്കാൻ മാത്രം'}</span>
+      {p && !hasLimit(partyLimits(c, p)) &&
+        <p className="k" style={{ margin: '4px 0' }}>{p.name}-ന് സ്വന്തം ബജറ്റ് ഇല്ല — കടയുടെ ബജറ്റ് മാത്രം.</p>}
+      {rows.map((x) => (
+        <div key={x.who} style={{ padding: '6px 0', borderTop: '1px dashed var(--line)' }}>
+          <b style={{ fontSize: 13 }}>{x.who}</b>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6, marginTop: 4 }}>
+            {[['ഇന്ന്', 'd'], ['ആഴ്ച', 'w'], ['മാസം', 'm']].map(([l, k]) => {
+              if (!(x.lim[k] > 0)) return <div key={k} className="k" style={{ fontSize: 12 }}>{l}<br />—</div>;
+              const left = x.lim[k] - x.use[k];
+              const after = left - a;
+              return (
+                <div key={k} style={{ fontSize: 12 }}>
+                  <span className="k">{l} · {money(x.lim[k])}</span><br />
+                  <b style={{ fontFamily: 'var(--mono)', color: after < 0 ? 'var(--beet)' : 'var(--leaf)' }}>
+                    ബാക്കി {money(left)}</b>
+                  {a > 0 && <><br /><small style={{ color: after < 0 ? 'var(--beet)' : 'var(--muted)' }}>
+                    ഇതിനു ശേഷം {money(after)}</small></>}
+                </div>
+              );
+            })}
+          </div>
         </div>
       ))}
     </div>
@@ -308,7 +321,7 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v26</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v27</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
@@ -1428,6 +1441,7 @@ function ItemBill({ c, kind, close }) {
                     {supplier ? `Goes to ${supplier.name}'s account — payable now ${money(outstanding(c, supplier.id))}`
                       : 'Choose the supplier so it lands in his account.'}
                   </p>
+                  <BudgetHint c={c} partyId={partyId ? Number(partyId) : null} amt={total} />
                 </>
               )
               : (
@@ -1839,7 +1853,10 @@ function Budget({ c }) {
   const s = c.settings;
   const admin = c.me.role === 'ADMIN';
   const [on, setOn] = useState(!!s.budget_on);
+  const [mode, setMode] = useState(shopIsFixed(c) ? 'amount' : 'pct');
   const [pct, setPct] = useState(String(num(s.budget_pct) || 70));
+  const [fx, setFx] = useState({ d: String(Math.round(num(s.budget_daily)) || ''),
+    w: String(Math.round(num(s.budget_weekly)) || ''), m: String(Math.round(num(s.budget_monthly)) || '') });
   const [edits, setEdits] = useState(null);
   const [showAll, setShowAll] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1847,12 +1864,17 @@ function Budget({ c }) {
   const avg = salesAvg(c);
   const lim = shopLimits(c);
   const use = purchaseUse(c, null);
+  const pctDay = avg * num(pct) / 100;
 
   const saveShop = async () => {
     setBusy(true);
-    await c.run('budget', { on, pct: num(pct) }, 'Budget saved', true);
+    await c.run('budget', { on, pct: num(pct), mode, daily: num(fx.d), weekly: num(fx.w), monthly: num(fx.m) },
+      'Budget saved', true);
     setBusy(false);
   };
+  // Start the ₹ boxes from today's % figures, so there is something sensible to edit.
+  const fillFromPct = () => setFx({ d: String(Math.round(pctDay)), w: String(Math.round(pctDay * 7)),
+    m: String(Math.round(pctDay * daysInMonth(c.date))) });
 
   // Each supplier's share of purchases over the last 60 days.
   const from60 = addDays(c.date, -59);
@@ -1866,44 +1888,73 @@ function Budget({ c }) {
   const histPct = (id) => (histTotal ? ((hist[id] || 0) / histTotal) * 100 : 0);
 
   const supp = c.parties.filter((p) => p.kind === 'supplier');
-  const saved = Object.fromEntries(supp.map((p) => [p.id, num(p.budget_share) ? String(num(p.budget_share)) : '']));
+  const savedRow = (p) => ({
+    mode: partyIsFixed(p) ? 'amount' : 'pct',
+    share: num(p.budget_share) ? String(num(p.budget_share)) : '',
+    d: num(p.budget_daily) ? String(Math.round(num(p.budget_daily))) : '',
+    w: num(p.budget_weekly) ? String(Math.round(num(p.budget_weekly))) : '',
+    m: num(p.budget_monthly) ? String(Math.round(num(p.budget_monthly))) : '',
+  });
+  const saved = Object.fromEntries(supp.map((p) => [p.id, savedRow(p)]));
   const rows = edits || saved;
+  const isSet = (r) => (r.mode === 'amount' ? num(r.d) + num(r.w) + num(r.m) > 0 : num(r.share) > 0);
   const list = supp
-    .filter((p) => showAll || hist[p.id] > 0 || num(rows[p.id]) > 0)
-    .sort((a, b) => (num(rows[b.id]) - num(rows[a.id])) || ((hist[b.id] || 0) - (hist[a.id] || 0)));
-  const setTotal = Object.values(rows).reduce((a, v) => a + num(v), 0);
+    .filter((p) => showAll || hist[p.id] > 0 || isSet(rows[p.id]))
+    .sort((a, b) => (isSet(rows[b.id]) - isSet(rows[a.id])) || ((hist[b.id] || 0) - (hist[a.id] || 0)));
+  const pctTotal = Object.values(rows).reduce((a, r) => a + (r.mode === 'pct' ? num(r.share) : 0), 0);
 
-  const setRow = (id, v) => setEdits({ ...rows, [id]: v });
-  // Fill every supplier's % from its share of the last 60 days of purchases.
+  const setRow = (id, patch) => setEdits({ ...rows, [id]: { ...rows[id], ...patch } });
+  // Fill the % of every supplier on % from its share of the last 60 days of purchases.
   const fromHistory = () => {
     const next = { ...rows };
-    supp.forEach((p) => { const h = histPct(p.id); next[p.id] = h >= 0.1 ? String(Math.round(h * 10) / 10) : ''; });
+    supp.forEach((p) => {
+      if (next[p.id].mode !== 'pct') return;
+      const h = histPct(p.id);
+      next[p.id] = { ...next[p.id], share: h >= 0.1 ? String(Math.round(h * 10) / 10) : '' };
+    });
     setEdits(next);
   };
-  const changed = edits ? Object.keys(edits).filter((id) => num(edits[id]) !== num(saved[id])) : [];
+  const same = (a, b) => a.mode === b.mode && num(a.share) === num(b.share) &&
+    num(a.d) === num(b.d) && num(a.w) === num(b.w) && num(a.m) === num(b.m);
+  const changed = edits ? Object.keys(edits).filter((id) => !same(edits[id], saved[id])) : [];
   const saveParties = async () => {
     setBusy(true);
-    const ok = await c.run('partyBudgets', { rows: changed.map((id) => ({ id: Number(id), share: num(edits[id]) })) },
-      `${changed.length} supplier % saved`, true);
+    const ok = await c.run('partyBudgets', {
+      rows: changed.map((id) => {
+        const r = edits[id];
+        return { id: Number(id), mode: r.mode, share: num(r.share), daily: num(r.d), weekly: num(r.w), monthly: num(r.m) };
+      }),
+    }, `${changed.length} supplier budgets saved`, true);
     if (ok) setEdits(null);
     setBusy(false);
   };
 
   const periods = [['ഇന്ന്', 'd', dshow(c.date)], ['ഈ ആഴ്ച', 'w', 'Mon–Sun'], ['ഈ മാസം', 'm', c.date.slice(0, 7)]];
+  const box = { padding: '8px', fontSize: 13, fontFamily: 'var(--mono)' };
+  const Toggle = ({ value, onPick }) => (
+    <div className="tabs" style={{ padding: 0 }}>
+      <button type="button" className={'tab' + (value === 'pct' ? ' on' : '')} onClick={() => onPick('pct')}>% സെയിൽസ്</button>
+      <button type="button" className={'tab' + (value === 'amount' ? ' on' : '')} onClick={() => onPick('amount')}>₹ തുക</button>
+    </div>
+  );
 
   return (
     <>
       <div className="card">
         <span className="lbl">Purchase budget · {s.budget_on ? 'ON — over budget is blocked' : 'OFF'}</span>
-        <div className="rowb"><span className="k">സെയിൽസ് ശരാശരി / ദിവസം · കഴിഞ്ഞ 28 ദിവസം</span>
-          <span className="v">{money(avg)}</span></div>
-        <p className="k" style={{ marginBottom: 6 }}>
-          ബജറ്റ് = സെയിൽസിന്റെ {num(s.budget_pct) || 70}%. സെയിൽസ് മാറുന്നതനുസരിച്ച് ദിവസവും തനിയെ മാറും.</p>
+        {shopIsFixed(c)
+          ? <p className="k" style={{ marginBottom: 6 }}>ബജറ്റ് = admin ഇട്ട ₹ തുക (fixed).</p>
+          : <>
+              <div className="rowb"><span className="k">സെയിൽസ് ശരാശരി / ദിവസം · കഴിഞ്ഞ 28 ദിവസം</span>
+                <span className="v">{money(avg)}</span></div>
+              <p className="k" style={{ marginBottom: 6 }}>
+                ബജറ്റ് = സെയിൽസിന്റെ {num(s.budget_pct) || 70}%. സെയിൽസ് മാറുന്നതനുസരിച്ച് ദിവസവും തനിയെ മാറും.</p>
+            </>}
         {periods.map(([l, k, sub]) => (
           <div key={k} style={{ padding: '9px 0', borderTop: '1px dashed var(--line)' }}>
             <div className="rowb" style={{ padding: 0 }}>
               <span className="k">{l} <small style={{ opacity: .7 }}>· {sub}</small></span>
-              <span className="v">{money(use[k])} / {lim[k] > 0 ? money(lim[k]) : 'no sales yet'}</span>
+              <span className="v">{money(use[k])} / {lim[k] > 0 ? money(lim[k]) : 'no limit'}</span>
             </div>
             {lim[k] > 0 && <>
               <Bar used={use[k]} limit={lim[k]} />
@@ -1923,32 +1974,52 @@ function Budget({ c }) {
               <button type="button" className={'tab' + (!on ? ' on' : '')} onClick={() => setOn(false)}>OFF</button>
             </div>
           </div>
-          <div className="f"><label className="lbl">Purchase = സെയിൽസിന്റെ എത്ര %</label>
-            <input inputMode="decimal" value={pct} onChange={(e) => setPct(e.target.value)} /></div>
-          <p className="k" style={{ marginBottom: 12 }}>
-            ഇപ്പോഴത്തെ സെയിൽസ് വെച്ച്: ദിവസം {money(avg * num(pct) / 100)} · ആഴ്ച {money(avg * num(pct) / 100 * 7)}
-            {' '}· മാസം {money(avg * num(pct) / 100 * daysInMonth(c.date))}</p>
+          <div className="f"><label className="lbl">കടയുടെ മൊത്തം ബജറ്റ് എങ്ങനെ</label>
+            <Toggle value={mode} onPick={setMode} /></div>
+          {mode === 'pct'
+            ? <>
+                <div className="f"><label className="lbl">Purchase = സെയിൽസിന്റെ എത്ര %</label>
+                  <input inputMode="decimal" value={pct} onChange={(e) => setPct(e.target.value)} /></div>
+                <p className="k" style={{ marginBottom: 12 }}>
+                  ഇപ്പോഴത്തെ സെയിൽസ് വെച്ച്: ദിവസം {money(pctDay)} · ആഴ്ച {money(pctDay * 7)}
+                  {' '}· മാസം {money(pctDay * daysInMonth(c.date))}</p>
+              </>
+            : <>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                  {[['d', 'ദിവസം ₹'], ['w', 'ആഴ്ച ₹'], ['m', 'മാസം ₹']].map(([k, l]) => (
+                    <div className="f" key={k}><label className="lbl">{l}</label>
+                      <input inputMode="decimal" value={fx[k]} placeholder="0"
+                        onChange={(e) => setFx({ ...fx, [k]: e.target.value })} /></div>
+                  ))}
+                </div>
+                <p className="k" style={{ marginBottom: 12 }}>
+                  ഒഴിച്ചിട്ടാൽ ആ കാലയളവിന് limit ഇല്ല. · <button className="pill" type="button" onClick={fillFromPct}>
+                  {num(pct) || 70}% കണക്ക് വെച്ച് നിറയ്ക്കുക</button></p>
+              </>}
           <button className="btn" disabled={busy} onClick={saveShop}>{busy ? 'Saving…' : 'Save'}</button>
         </div>
       )}
 
       <div className="card">
-        <span className="lbl">Party-wise budget · മൊത്തം ബജറ്റിന്റെ %</span>
+        <span className="lbl">Party-wise budget</span>
         <p className="k" style={{ marginBottom: 8 }}>
-          ഉദാ: മൊത്തം ബജറ്റ് ₹1,00,000, M E N Appu 26% → ₹26,000. % ഇടാത്ത supplier-ന് സ്വന്തം limit ഇല്ല,
-          കടയുടെ മൊത്തം ബജറ്റ് മാത്രം.</p>
+          ഓരോ supplier-നും <b>%</b> (മൊത്തം ബജറ്റിന്റെ ഭാഗം — ₹1,00,000-ന്റെ 26% = ₹26,000) അല്ലെങ്കിൽ <b>₹ തുക</b> നേരിട്ട്.
+          ഒന്നും ഇടാത്ത supplier-ന് സ്വന്തം limit ഇല്ല, കടയുടെ മൊത്തം ബജറ്റ് മാത്രം.</p>
         {admin && (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10, alignItems: 'center' }}>
             <button className="pill" onClick={fromHistory}>ചരിത്രം വെച്ച് % നിറയ്ക്കുക</button>
             {edits && <button className="pill" onClick={() => setEdits(null)}>Undo changes</button>}
-            <span className="k" style={{ color: setTotal > 100.5 ? 'var(--beet)' : 'var(--muted)' }}>
-              ആകെ set ചെയ്തത് {Math.round(setTotal * 10) / 10}%{setTotal > 100.5 ? ' — 100% കൂടുതൽ' : ''}</span>
+            <span className="k" style={{ color: pctTotal > 100.5 ? 'var(--beet)' : 'var(--muted)' }}>
+              % ആകെ {Math.round(pctTotal * 10) / 10}%{pctTotal > 100.5 ? ' — 100% കൂടുതൽ' : ''}</span>
           </div>
         )}
         {list.length === 0 ? <p className="empty">കഴിഞ്ഞ 60 ദിവസത്തിൽ purchase ഇല്ല.</p> : list.map((p) => {
-          const sh = num(rows[p.id]) / 100;
-          const pl = { d: lim.d * sh, w: lim.w * sh, m: lim.m * sh };
+          const r = rows[p.id];
+          const pl = r.mode === 'amount'
+            ? { d: num(r.d), w: num(r.w), m: num(r.m) }
+            : { d: lim.d * num(r.share) / 100, w: lim.w * num(r.share) / 100, m: lim.m * num(r.share) / 100 };
           const u = purchaseUse(c, p.id);
+          const part = (l, k) => `${l} ${money(u[k])}${pl[k] > 0 ? ' / ' + money(pl[k]) : ''}`;
           return (
             <div key={p.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--line)' }}>
               <div className="rowb" style={{ padding: 0, alignItems: 'center' }}>
@@ -1957,19 +2028,30 @@ function Budget({ c }) {
                   <small className="k" style={{ display: 'block' }}>ചരിത്രം {histPct(p.id).toFixed(1)}% · {money(hist[p.id] || 0)}</small>
                 </div>
                 {admin
-                  ? <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <input inputMode="decimal" aria-label={p.name + ' %'} placeholder="%"
-                        style={{ width: 70, padding: '8px', fontSize: 14, fontFamily: 'var(--mono)', textAlign: 'right' }}
-                        value={rows[p.id] || ''} onChange={(e) => setRow(p.id, e.target.value)} />
-                      <span className="k">%</span>
+                  ? <div style={{ display: 'flex', gap: 4 }}>
+                      {['pct', 'amount'].map((m) => (
+                        <button key={m} type="button" className={'pill' + (r.mode === m ? ' on' : '')}
+                          style={r.mode === m ? { background: 'var(--mango)', color: '#000' } : undefined}
+                          onClick={() => setRow(p.id, { mode: m })}>{m === 'pct' ? '%' : '₹'}</button>
+                      ))}
                     </div>
-                  : <span className="v">{sh ? (sh * 100).toFixed(1) + '%' : '—'}</span>}
+                  : <span className="v">{budgetTag(p) || '—'}</span>}
               </div>
-              {sh > 0
-                ? <small className="k">
-                    ഇന്ന് {money(u.d)} / {money(pl.d)} · ആഴ്ച {money(u.w)} / {money(pl.w)} · മാസം {money(u.m)} / {money(pl.m)}
-                  </small>
-                : <small className="k">ഇന്ന് {money(u.d)} · ആഴ്ച {money(u.w)} · മാസം {money(u.m)} · limit ഇല്ല</small>}
+              {admin && (r.mode === 'pct'
+                ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
+                    <input inputMode="decimal" aria-label={p.name + ' %'} placeholder="%" style={{ ...box, width: 90 }}
+                      value={r.share} onChange={(e) => setRow(p.id, { share: e.target.value })} />
+                    <span className="k">% മൊത്തം ബജറ്റിന്റെ</span>
+                  </div>
+                : <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6, marginTop: 6 }}>
+                    {[['d', 'ദിവസം ₹'], ['w', 'ആഴ്ച ₹'], ['m', 'മാസം ₹']].map(([k, l]) => (
+                      <input key={k} inputMode="decimal" style={box} placeholder={l} aria-label={p.name + ' ' + l}
+                        value={r[k]} onChange={(e) => setRow(p.id, { [k]: e.target.value })} />
+                    ))}
+                  </div>)}
+              <small className="k">
+                {part('ഇന്ന്', 'd')} · {part('ആഴ്ച', 'w')} · {part('മാസം', 'm')}{hasLimit(pl) ? '' : ' · limit ഇല്ല'}
+              </small>
             </div>
           );
         })}
@@ -1977,7 +2059,7 @@ function Budget({ c }) {
           {showAll ? 'Purchase ഉള്ളവ മാത്രം' : 'എല്ലാ supplier-ഉം കാണിക്കുക'}</button>
         {admin && changed.length > 0 && (
           <button className="btn" style={{ marginTop: 12 }} disabled={busy} onClick={saveParties}>
-            {busy ? 'Saving…' : `Save ${changed.length} supplier %`}</button>
+            {busy ? 'Saving…' : `Save ${changed.length} supplier budgets`}</button>
         )}
       </div>
     </>

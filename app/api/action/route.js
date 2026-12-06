@@ -337,8 +337,15 @@ export async function POST(req) {
       case 'budget': {
         if (me.role !== 'ADMIN') return bad('Only an admin can change the purchase budget.');
         const pct = Math.min(100, Math.max(1, Number(payload.pct) || 70));
-        await sql`UPDATE settings SET budget_on = ${payload.on === true}, budget_pct = ${pct} WHERE id = 1`;
-        await log(me.name, `Purchase budget ${payload.on === true ? 'ON' : 'OFF'} at ${pct}% of sales`);
+        const amt = payload.mode === 'amount';
+        const v = (x) => (amt ? Math.max(0, Math.round(Number(x) || 0)) : 0);
+        await sql`
+          UPDATE settings SET budget_on = ${payload.on === true}, budget_pct = ${pct},
+            budget_daily = ${v(payload.daily)}, budget_weekly = ${v(payload.weekly)}, budget_monthly = ${v(payload.monthly)}
+          WHERE id = 1`;
+        await log(me.name, `Purchase budget ${payload.on === true ? 'ON' : 'OFF'} — ` + (amt
+          ? `fixed: day ${money(v(payload.daily))}, week ${money(v(payload.weekly))}, month ${money(v(payload.monthly))}`
+          : `${pct}% of sales`));
         return ok();
       }
 
@@ -346,8 +353,15 @@ export async function POST(req) {
         if (me.role !== 'ADMIN') return bad('Only an admin can change supplier budgets.');
         const list = Array.isArray(payload.rows) ? payload.rows : [];
         const v = (x) => Math.min(100, Math.max(0, Math.round((Number(x) || 0) * 100) / 100));
+        const a = (x) => Math.max(0, Math.round(Number(x) || 0));
         for (const r of list) {
-          await sql`UPDATE parties SET budget_share = ${v(r.share)} WHERE id = ${Number(r.id)} AND kind = 'supplier'`;
+          // A supplier is either on a % share or on fixed ₹ amounts, never both.
+          const isAmt = r.mode === 'amount';
+          await sql`
+            UPDATE parties SET budget_share = ${isAmt ? 0 : v(r.share)},
+              budget_daily = ${isAmt ? a(r.daily) : 0}, budget_weekly = ${isAmt ? a(r.weekly) : 0},
+              budget_monthly = ${isAmt ? a(r.monthly) : 0}
+            WHERE id = ${Number(r.id)} AND kind = 'supplier'`;
         }
         await log(me.name, `Updated supplier budget % for ${list.length} suppliers`);
         return ok();
