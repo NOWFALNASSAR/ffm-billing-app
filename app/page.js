@@ -463,7 +463,7 @@ function TxRow({ t, c }) {
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         <span className="v" style={{ color: net > 0 ? 'var(--leaf)' : net < 0 ? 'var(--beet)' : 'var(--muted)' }}>
           {net > 0 ? '+' : net < 0 ? '−' : ''}{money(t.amount)}</span>
-        {!c.dayLocked && c.me.role !== 'BILLING' && (
+        {!c.dayLocked && c.me.role === 'ADMIN' && (
           <button className="pill" onClick={() => c.run('deleteEntry', { id: t.id }, 'Entry deleted')}>del</button>
         )}
       </div>
@@ -1101,7 +1101,7 @@ function ItemForm({ c, close }) {
                   </button>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button className="pill" onClick={() => load(it)}>edit</button>
-                    {c.me.role !== 'BILLING' && (
+                    {c.me.role === 'ADMIN' && (
                       <button className="pill" onClick={() => {
                         if (window.confirm(`Remove ${it.name}? Past bills keep it.`))
                           c.run('removeItem', { id: it.id }, 'Item removed', true);
@@ -2720,8 +2720,8 @@ function Staff({ c }) {
         <p className="empty" style={{ fontSize: 12, padding: '10px 0 0' }}>
           <b>Billing</b> enters today's sales, purchases, expenses and closes the day. Cannot back-date, delete,
           reopen, bulk upload, or see settings.<br />
-          <b>Manager</b> can back-date, delete entries, reopen days, bulk upload, enter opening figures and stock value.<br />
-          <b>Admin</b> everything, plus staff.
+          <b>Manager</b> can back-date, reopen days, bulk upload, enter opening figures and stock value.<br />
+          <b>Admin</b> everything, plus staff. Only the admin can delete entries, bills or items.
         </p>
       </div>
     </div>

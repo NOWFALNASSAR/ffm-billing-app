@@ -69,7 +69,7 @@ export async function POST(req) {
       }
 
       case 'deleteEntry': {
-        if (me.role === 'BILLING') return bad('Billing staff cannot delete entries.');
+        if (me.role !== 'ADMIN') return bad('Only the admin can delete entries.');
         const rows = await sql`SELECT * FROM entries WHERE id = ${payload.id}`;
         if (!rows[0]) return bad('Entry not found.');
         const closed = await sql`SELECT status FROM closings WHERE biz_date = ${rows[0].biz_date}`;
@@ -214,7 +214,7 @@ export async function POST(req) {
       }
 
       case 'removeItem': {
-        if (me.role === 'BILLING') return bad('Billing staff cannot remove items.');
+        if (me.role !== 'ADMIN') return bad('Only the admin can remove items.');
         await sql`UPDATE items SET is_active = false WHERE id = ${payload.id}`;
         return ok();
       }
@@ -265,7 +265,7 @@ export async function POST(req) {
       }
 
       case 'deleteBill': {
-        if (me.role === 'BILLING') return bad('Billing staff cannot delete bills.');
+        if (me.role !== 'ADMIN') return bad('Only the admin can delete bills.');
         await sql`DELETE FROM bills WHERE id = ${payload.id}`;
         return ok();
       }
