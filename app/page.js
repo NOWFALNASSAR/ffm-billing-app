@@ -189,13 +189,23 @@ export default function Page() {
 
   const say = (m) => { setToast(m); setTimeout(() => setToast(''), 2200); };
 
+  // Ask the server for data only when something changed (it answers "same" otherwise).
+  // A slow, older reply never overwrites a newer one.
+  const stampRef = useRef('');
+  const seqRef = useRef(0);
   const refresh = useCallback(async () => {
-    const r = await fetch('/api/data');
-    if (r.status === 401) { setSignedOut(true); setData(null); return; }
-    const j = await r.json();
-    if (j.error) { say(j.error); return; }
-    setSignedOut(false);
-    setData(j);
+    const seq = ++seqRef.current;
+    try {
+      const r = await fetch('/api/data' + (stampRef.current ? '?stamp=' + stampRef.current : ''), { cache: 'no-store' });
+      if (r.status === 401) { setSignedOut(true); setData(null); return; }
+      const j = await r.json();
+      if (seq !== seqRef.current) return;
+      if (j.error) { say(j.error); return; }
+      setSignedOut(false);
+      if (j.same) return;
+      stampRef.current = j.stamp || '';
+      setData(j);
+    } catch { /* offline for a moment — the next tick tries again */ }
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
@@ -216,7 +226,7 @@ export default function Page() {
   }, [refresh]);
 
   const run = async (action, payload, msg, keepOpen) => {
-    try { await post(action, payload); await refresh(); if (msg) say(msg); if (!keepOpen) setSheet(null); return true; }
+    try { await post(action, payload); refresh(); if (msg) say(msg); if (!keepOpen) setSheet(null); return true; }
     catch (e) { say(e.message); return false; }
   };
 
@@ -298,11 +308,11 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v25</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v26</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
-          : <input type="date" value={date} max={today()} onChange={(e) => setDate(e.target.value)}
+          : <input type="date" value={date} max={today()} min={data.since || undefined} onChange={(e) => setDate(e.target.value)}
               style={{ width: 152, padding: '9px 10px', fontSize: 13 }} />}
       </header>
 
@@ -550,32 +560,17 @@ function Entry(c) {
   );
 }
 
+// Balance over the whole history, worked out by the server in one query.
 function outstanding(c, partyId) {
   const p = c.parties.find((x) => x.id === partyId);
-  if (!p) return 0;
-  let bal = Number(p.opening || 0);
-  c.entries.filter((t) => t.party_id === partyId).forEach((t) => {
-    const a = Number(t.amount);
-    if ((t.type === 'purchase' || t.type === 'opening_purchase') && t.mode === 'credit') bal += a;
-    if (t.type === 'purchase_return' && t.mode === 'credit') bal -= a;
-    if (t.type === 'supplier_payment') bal -= a;
-    if (t.type === 'sale' && t.mode === 'credit') bal += a;
-    if (t.type === 'customer_collection') bal -= a;
-  });
-  return bal;
+  return p ? Number(p.bal) || 0 : 0;
 }
 
 /* ------------------------- ledger sorting and filters --------------------- */
-// Last purchase / last payment date for every ledger, in one pass.
-function partyStats(entries) {
+// Last purchase / last payment date and total spent for every ledger (from the server, whole history).
+function partyStats(parties) {
   const st = {};
-  for (const t of entries) {
-    if (!t.party_id) continue;
-    const x = st[t.party_id] || (st[t.party_id] = { buy: '', pay: '', spent: 0 });
-    if (['purchase', 'opening_purchase', 'sale'].includes(t.type) && t.date > x.buy) x.buy = t.date;
-    if (['supplier_payment', 'customer_collection', 'expense'].includes(t.type) && t.date > x.pay) x.pay = t.date;
-    if (t.type === 'expense') x.spent += Number(t.amount);
-  }
+  for (const p of parties) st[p.id] = { buy: p.last_buy || '', pay: p.last_pay || '', spent: Number(p.spent) || 0 };
   return st;
 }
 
@@ -620,7 +615,7 @@ function SortBar({ kind, sort, setSort, q, setQ }) {
 function PartyList({ c, kind, onOpen }) {
   const [sort, setSort] = useState(kind === 'expense' ? 'pay' : 'name');
   const [q, setQ] = useState('');
-  const st = useMemo(() => partyStats(c.entries), [c.entries]);
+  const st = useMemo(() => partyStats(c.parties), [c.parties]);
   const all = c.parties.filter((p) => p.kind === kind);
   const rows = sortParties(c, all, sort, st, q);
   const total = all.reduce((a, p) => a + ledgerValue(c, p, st), 0);
@@ -655,7 +650,7 @@ function PartyList({ c, kind, onOpen }) {
 function PartyPicker({ c, kind, value, onChange, label }) {
   const [q, setQ] = useState('');
   const [sort, setSort] = useState('name');
-  const st = useMemo(() => partyStats(c.entries), [c.entries]);
+  const st = useMemo(() => partyStats(c.parties), [c.parties]);
   const list = sortParties(c, c.parties.filter((p) => p.kind === kind), sort, st, '').map((x) => x.p);
   const shown = q.trim()
     ? list.filter((p) => p.name.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 6)
@@ -740,7 +735,7 @@ function TxnForm({ c, type, close }) {
     };
     let done;
     if (type === 'purchase') {
-      try { await postPurchase(c, 'entry', payload); await c.refresh(); done = true; }
+      try { await postPurchase(c, 'entry', payload); c.refresh(); done = true; }
       catch (e) { c.say(e.message); done = false; }
     } else {
       done = await c.run('entry', payload, null, true);
@@ -1726,10 +1721,22 @@ function BulkForm({ c, close }) {
 function Books(c) {
   const [view, setView] = useState('supplier');
   const [open, setOpen] = useState(null);
+  const [hist, setHist] = useState(null);
+
+  // A ledger's full history is fetched when it is opened (the phone keeps only recent entries).
+  useEffect(() => {
+    if (!open) { setHist(null); return; }
+    let live = true;
+    setHist(null);
+    fetch('/api/data?party=' + open, { cache: 'no-store' }).then((r) => r.json())
+      .then((j) => { if (live) setHist(j.entries || []); }).catch(() => { if (live) setHist([]); });
+    return () => { live = false; };
+  }, [open, c.data.stamp]);
 
   if (open) {
     const p = c.parties.find((x) => x.id === open);
-    const rows = c.entries.filter((t) => t.party_id === open);
+    if (!p) return <button className="pill" style={{ marginTop: 14 }} onClick={() => setOpen(null)}>← Back</button>;
+    const rows = hist || c.entries.filter((t) => t.party_id === open);
     return (
       <>
         <button className="pill" style={{ marginTop: 14 }} onClick={() => setOpen(null)}>← Back</button>
@@ -1746,7 +1753,7 @@ function Books(c) {
             </>}
         </div>
         <div className="card">
-          <span className="lbl">Transactions</span>
+          <span className="lbl">Transactions{hist ? ` · ${rows.length}` : ' · loading full history…'}</span>
           {rows.length === 0 ? <p className="empty">No entries yet.</p> : rows.map((t) => (
             <div className="item" key={t.id}>
               <div><b style={{ fontSize: 14 }}>{LABEL[t.type]}</b>
@@ -2147,7 +2154,7 @@ function Ledger({ c }) {
   const rows = c.live.filter((t) => t.date >= from && t.date <= c.date)
     .slice().sort((a, b) => (a.date === b.date ? a.id - b.id : a.date < b.date ? -1 : 1));
 
-  const openBefore = c.live.filter((t) => t.date < from)
+  const openBefore = (Number(c.data.base?.cash) || 0) + c.live.filter((t) => t.date < from)
     .reduce((a, t) => a + (['bank_deposit', 'bank_withdraw'].includes(t.type) ? 0 : cashEffect(t)), 0);
 
   let running = openBefore;
