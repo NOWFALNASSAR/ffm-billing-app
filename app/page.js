@@ -1616,8 +1616,8 @@ function Books(c) {
 
   return (
     <>
-      <div className="tabs">
-        {[['ledger', 'Ledger'], ['shoppers', 'Shoppers'], ['reserve', 'Reserve'], ['supplier', 'Payable'], ['customer', 'Receivable'], ['orders', 'Orders'], ['items', 'Items'], ['bills', 'Bills'], ['budget', 'Budget']].map(([k, l]) => (
+      <div className="tabs" style={{ flexWrap: 'wrap' }}>
+        {[['ledger', 'Ledger'], ['budget', 'Budget'], ['shoppers', 'Shoppers'], ['reserve', 'Reserve'], ['supplier', 'Payable'], ['customer', 'Receivable'], ['orders', 'Orders'], ['items', 'Items'], ['bills', 'Bills']].map(([k, l]) => (
           <button key={k} className={'tab' + (view === k ? ' on' : '')} onClick={() => setView(k)}>{l}</button>))}
       </div>
 
