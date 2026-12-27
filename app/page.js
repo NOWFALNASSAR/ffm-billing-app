@@ -320,7 +320,7 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v28</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v29</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
@@ -1772,7 +1772,11 @@ function Books(c) {
             <div className="item" key={t.id}>
               <div><b style={{ fontSize: 14 }}>{LABEL[t.type]}</b>
                 <small>{dshow(t.date)} · {t.mode}{t.ref_no ? ' · ' + t.ref_no : ''}{t.remarks ? ' · ' + t.remarks : ''}</small></div>
-              <span className="v">{money(t.amount)}</span>
+              {p.kind === 'supplier' && t.bal_after != null
+                ? <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <span className="v">{money(t.amount)}</span>
+                    <small>Balance <b style={{ fontFamily: 'var(--mono)', color: 'var(--chalk)' }}>{money(t.bal_after)}</b></small></div>
+                : <span className="v">{money(t.amount)}</span>}
             </div>
           ))}
         </div>

@@ -32,11 +32,21 @@ export async function GET(req) {
     const url = new URL(req.url);
 
     // Full history of one ledger, loaded when it is opened.
+    // bal_after = balance after that entry. Same rule as the party balance (bal) further down: change both together.
     const party = Number(url.searchParams.get('party'));
     if (party) {
       const rows = await sql`
-        SELECT id, type, biz_date::text AS date, party_id, amount, mode, category, ref_no, remarks, created_by, is_setup
-          FROM entries WHERE party_id = ${party} ORDER BY biz_date DESC, id DESC`;
+        SELECT e.id, e.type, e.biz_date::text AS date, e.party_id, e.amount, e.mode, e.category, e.ref_no,
+               e.remarks, e.created_by, e.is_setup,
+               p.opening + SUM(CASE
+                 WHEN e.type IN ('purchase','opening_purchase') AND e.mode = 'credit' THEN e.amount
+                 WHEN e.type = 'purchase_return' AND e.mode = 'credit' THEN -e.amount
+                 WHEN e.type = 'supplier_payment' THEN -e.amount
+                 WHEN e.type = 'sale' AND e.mode = 'credit' THEN e.amount
+                 WHEN e.type = 'customer_collection' THEN -e.amount
+                 ELSE 0 END) OVER (ORDER BY e.biz_date, e.id) AS bal_after
+          FROM entries e JOIN parties p ON p.id = e.party_id
+         WHERE e.party_id = ${party} ORDER BY e.biz_date DESC, e.id DESC`;
       return NextResponse.json({ entries: rows });
     }
 
