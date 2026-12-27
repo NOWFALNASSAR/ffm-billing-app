@@ -297,14 +297,13 @@ export default function Page() {
   const expectedTotal = openingTotal + moneyIn - moneyOut;      // cash + bank together
   const reservedToday = dayTx.reduce((a, t) => a + Math.max(0, bankMove(t)), 0);
   const takenBackToday = dayTx.reduce((a, t) => a + Math.max(0, -bankMove(t)), 0);
+  const bankedToday = dayTx.reduce((a, t) => a + bankMove(t), 0);
   const bankTotal = openingBank + bankedToday;                 // total set aside
   const reserveByName = {};
   live.filter((t) => t.date <= date && bankMove(t) !== 0).forEach((t) => {
     const n = t.category || 'Unnamed';
     reserveByName[n] = (reserveByName[n] || 0) + bankMove(t);
   });
-
-  const bankedToday = dayTx.reduce((a, t) => a + bankMove(t), 0);
 
   const c = {
     data, me, parties, entries, live, closings, settings, items, orders, bills, stock, users,
@@ -321,7 +320,7 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v27</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v28</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
@@ -940,6 +939,7 @@ function SetupForm({ c, close }) {
 
 /* --------------------------------- pickers -------------------------------- */
 function PartyForm({ c, close }) {
+  const admin = c.me.role === 'ADMIN';   // a manager can add suppliers only
   const [kind, setKind] = useState('supplier');
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -957,19 +957,19 @@ function PartyForm({ c, close }) {
     <div className="sheet" onClick={close}>
       <div className="sheetin" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-          <div className="brand" style={{ fontSize: 18 }}>New ledger · admin</div>
+          <div className="brand" style={{ fontSize: 18 }}>{admin ? 'New ledger · admin' : 'New supplier'}</div>
           <button className="pill" onClick={close}>Close</button>
         </div>
         <div className="save-top">
           <button className="btn" disabled={!name.trim()} onClick={save}>
             Add {kind}{saved > 0 ? ` · ${saved} done` : ''}</button>
         </div>
-        <div className="f"><label className="lbl">Type</label>
+        {admin && <div className="f"><label className="lbl">Type</label>
           <div className="tabs" style={{ padding: 0 }}>
             {['supplier', 'customer', 'expense'].map((k) => (
               <button key={k} type="button" className={'tab' + (kind === k ? ' on' : '')}
                 onClick={() => setKind(k)}>{k}</button>))}
-          </div></div>
+          </div></div>}
         <div className="f"><label className="lbl">Name</label>
           <input ref={nameRef} autoFocus value={name} onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && name.trim()) save(); }}
@@ -2518,6 +2518,13 @@ function Reports(c) {
         </div>
       )}
 
+      {c.me.role === 'MANAGER' && (
+        <div className="card">
+          <span className="lbl">Suppliers · {c.parties.filter((p) => p.kind === 'supplier').length}</span>
+          <button className="btn" style={{ marginTop: 10 }} onClick={() => c.setSheet('party')}>Add supplier</button>
+        </div>
+      )}
+
       <div className="card">
         <span className="lbl">{dshow(from)} → {dshow(c.date)}</span>
         <div className="big" style={{ color: 'var(--mango)' }}>{money(sales)}</div>
@@ -2809,7 +2816,7 @@ function Staff({ c }) {
         <p className="empty" style={{ fontSize: 12, padding: '10px 0 0' }}>
           <b>Billing</b> enters today's sales, purchases, expenses and closes the day. Cannot back-date, delete,
           reopen, bulk upload, or see settings.<br />
-          <b>Manager</b> can back-date, reopen days, bulk upload, enter opening figures and stock value.<br />
+          <b>Manager</b> can back-date, reopen days, bulk upload, add suppliers, enter opening figures and stock value.<br />
           <b>Admin</b> everything, plus staff. Only the admin can delete entries, bills or items.
         </p>
       </div>
