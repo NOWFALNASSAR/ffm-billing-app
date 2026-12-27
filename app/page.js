@@ -320,7 +320,7 @@ export default function Page() {
       <header className="bar">
         <div style={{ flex: 1 }}>
           <div className="brand">{settings.shop_name}</div>
-          <div className="sub">{me.role.toLowerCase()} · {me.name} · v29</div>
+          <div className="sub">{me.role.toLowerCase()} · {me.name} · v30</div>
         </div>
         {me.role === 'BILLING'
           ? <div className="pill" style={{ padding: '9px 12px' }}>{dshow(date)} · today only</div>
@@ -644,7 +644,7 @@ function PartyList({ c, kind, onOpen }) {
       <div className="card">
         {rows.length === 0
           ? <p className="empty">{kind === 'expense'
-              ? 'No expense ledgers yet. Admin: Reports → Add ledger (e.g. Chitty).' : 'Nothing here.'}</p>
+              ? 'No expense ledgers yet. Admin or manager: Reports → Add ledger (e.g. Chitty).' : 'Nothing here.'}</p>
           : rows.map(({ p, val, buy, pay }) => (
             <button key={p.id} className="item" style={{ width: '100%', textAlign: 'left' }} onClick={() => onOpen(p.id)}>
               <div style={{ minWidth: 0 }}><b style={{ fontSize: 15 }}>{p.name}</b>
@@ -801,7 +801,7 @@ function TxnForm({ c, type, close }) {
             )}
             {c.parties.every((p) => p.kind !== 'expense') && (
               <p className="k" style={{ marginTop: -6, marginBottom: 12 }}>
-                No expense ledgers yet. Admin can add one: Reports → Add ledger.</p>
+                No expense ledgers yet. Admin or manager can add one: Reports → Add ledger.</p>
             )}
           </>
         )}
@@ -917,7 +917,7 @@ function SetupForm({ c, close }) {
         {needsParty && <PartyPicker c={c} kind={kind} value={partyId} onChange={setPartyId} />}
         {needsParty && kind === 'customer' &&
           <p className="k" style={{ marginTop: -6, marginBottom: 12 }}>
-            If the lender is not listed, ask the admin to add them (Reports → Add ledger).</p>}
+            If the lender is not listed, ask the admin or manager to add them (Reports → Add ledger).</p>}
 
         <div className="f"><label className="lbl">Amount</label>
           <input ref={amtRef} inputMode="decimal" autoFocus value={amount} placeholder="0"
@@ -939,7 +939,6 @@ function SetupForm({ c, close }) {
 
 /* --------------------------------- pickers -------------------------------- */
 function PartyForm({ c, close }) {
-  const admin = c.me.role === 'ADMIN';   // a manager can add suppliers only
   const [kind, setKind] = useState('supplier');
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -957,19 +956,19 @@ function PartyForm({ c, close }) {
     <div className="sheet" onClick={close}>
       <div className="sheetin" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-          <div className="brand" style={{ fontSize: 18 }}>{admin ? 'New ledger · admin' : 'New supplier'}</div>
+          <div className="brand" style={{ fontSize: 18 }}>New ledger</div>
           <button className="pill" onClick={close}>Close</button>
         </div>
         <div className="save-top">
           <button className="btn" disabled={!name.trim()} onClick={save}>
             Add {kind}{saved > 0 ? ` · ${saved} done` : ''}</button>
         </div>
-        {admin && <div className="f"><label className="lbl">Type</label>
+        <div className="f"><label className="lbl">Type</label>
           <div className="tabs" style={{ padding: 0 }}>
             {['supplier', 'customer', 'expense'].map((k) => (
               <button key={k} type="button" className={'tab' + (kind === k ? ' on' : '')}
                 onClick={() => setKind(k)}>{k}</button>))}
-          </div></div>}
+          </div></div>
         <div className="f"><label className="lbl">Name</label>
           <input ref={nameRef} autoFocus value={name} onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && name.trim()) save(); }}
@@ -2512,20 +2511,13 @@ function Reports(c) {
           <button key={k} className={'tab' + (range === k ? ' on' : '')} onClick={() => setRange(k)}>{l}</button>))}
       </div>
 
-      {c.me.role === 'ADMIN' && (
+      {['ADMIN', 'MANAGER'].includes(c.me.role) && (
         <div className="card">
-          <span className="lbl">Ledgers · admin only</span>
+          <span className="lbl">Ledgers · admin and manager</span>
           <p className="k" style={{ marginBottom: 10 }}>
             Suppliers {c.parties.filter((p) => p.kind === 'supplier').length} · customers {c.parties.filter((p) => p.kind === 'customer').length}
             {' '}· expense ledgers {c.parties.filter((p) => p.kind === 'expense').length}</p>
           <button className="btn" onClick={() => c.setSheet('party')}>Add ledger — supplier, customer or expense</button>
-        </div>
-      )}
-
-      {c.me.role === 'MANAGER' && (
-        <div className="card">
-          <span className="lbl">Suppliers · {c.parties.filter((p) => p.kind === 'supplier').length}</span>
-          <button className="btn" style={{ marginTop: 10 }} onClick={() => c.setSheet('party')}>Add supplier</button>
         </div>
       )}
 
@@ -2820,7 +2812,7 @@ function Staff({ c }) {
         <p className="empty" style={{ fontSize: 12, padding: '10px 0 0' }}>
           <b>Billing</b> enters today's sales, purchases, expenses and closes the day. Cannot back-date, delete,
           reopen, bulk upload, or see settings.<br />
-          <b>Manager</b> can back-date, reopen days, bulk upload, add suppliers, enter opening figures and stock value.<br />
+          <b>Manager</b> can back-date, reopen days, bulk upload, add ledgers, enter opening figures and stock value.<br />
           <b>Admin</b> everything, plus staff. Only the admin can delete entries, bills or items.
         </p>
       </div>

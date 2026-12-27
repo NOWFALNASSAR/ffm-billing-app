@@ -172,11 +172,7 @@ export async function POST(req) {
 
       /* ------------------------------- parties ----------------------------- */
       case 'party': {
-        // A manager may add suppliers. Customers and expense ledgers stay with the admin.
-        if (me.role !== 'ADMIN' && !(me.role === 'MANAGER' && payload.kind === 'supplier')) {
-          return bad(me.role === 'MANAGER' ? 'A manager can add suppliers only. Ask the admin for other ledgers.'
-            : 'Only an admin can add a ledger.');
-        }
+        if (!['ADMIN', 'MANAGER'].includes(me.role)) return bad('Only a manager or admin can add a ledger.');
         const name = String(payload.name || '').trim();
         if (!name) return bad('Name is needed.');
         if (!['supplier', 'customer', 'expense'].includes(payload.kind)) return bad('Choose supplier, customer or expense.');
